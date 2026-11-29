@@ -40,7 +40,7 @@ json_remove json_replace json_set json_type json_valid jsonb jsonb_array
 jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
 jsonb_patch jsonb_remove jsonb_replace jsonb_set -> ->>
 sqlite_rename_column sqlite_rename_table sqlite_rename_test sqlite_drop_column
-sqlite_rename_quotefix`) {
+sqlite_rename_quotefix match bm25 highlight snippet`) {
 		m[name] = true
 	}
 	return m
@@ -73,7 +73,9 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	if p.schema && db == "temp" && a == "sqlite_temp_master" && (action == driver.AuthRead || action == driver.AuthUpdate) {
 		return driver.AuthorizerOK
 	}
-	if db != "" && db != "main" {
+	// SQLITE_ALTER_TABLE passes the database in a; for DROP COLUMN SQLite puts
+	// the column name in the database slot.
+	if db != "" && db != "main" && action != driver.AuthAlterTable {
 		return p.deny()
 	}
 	switch action {
@@ -84,7 +86,22 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthFunction:
 		allow = sqlFunctions[strings.ToLower(b)]
 	case driver.AuthRead:
-		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema)
+		// ALTER TABLE ADD COLUMN on STRICT or CHECK tables verifies existing rows
+		// with an internal quick_check; it reads only the table being altered.
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema) ||
+			(a == "pragma_quick_check" && p.schema)
+	case driver.AuthCreateTrigger, driver.AuthDropTrigger:
+		// Trigger bodies are authorized by this same policy whenever SQLite
+		// compiles them; validateSQLSchema compiles every new body before commit.
+		allow = sqlObject(a) && sqlObject(b) && !p.managed[strings.ToLower(b)]
+		if allow {
+			p.recordSchema(b)
+		}
+	case driver.AuthCreateVTable, driver.AuthDropVTable:
+		allow = sqlObject(a) && strings.EqualFold(b, "fts5") && !p.managed[strings.ToLower(a)]
+		if allow {
+			p.recordSchema(a)
+		}
 	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
 		// SQLite itself writes its schema catalog for DDL. Defensive mode prevents
 		// explicit catalog mutation, and writable_schema cannot be enabled.
@@ -122,6 +139,11 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 		case "table_info", "table_xinfo", "index_info", "index_xinfo", "index_list", "foreign_key_list":
 			allow = sqlObject(b)
 		case "page_count", "page_size", "freelist_count":
+			allow = b == ""
+		case "quick_check":
+			allow = p.schema && sqlObject(b)
+		case "data_version":
+			// FTS5 reads it to invalidate its structure cache.
 			allow = b == ""
 		}
 		// Attach/detach (including VACUUM INTO), transaction control, TEMP objects,
@@ -222,6 +244,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	}
 	var tables, views []string
 	seen := make(map[string]bool)
+	vtabs := make(map[string]bool)
 	for rows.Next() {
 		var typ, name, owner, definition string
 		if err := rows.Scan(&typ, &name, &owner, &definition); err != nil {
@@ -253,6 +276,9 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		}
 		if !p.existing[name] {
 			p.changes[name] = true
+		}
+		if typ == "table" && strings.HasPrefix(strings.ToUpper(definition), "CREATE VIRTUAL TABLE") {
+			vtabs[name] = true
 		}
 		if typ == "view" {
 			views = append(views, name)
@@ -289,10 +315,38 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return err
 		}
 	}
+	// FTS5 virtual tables own read-only shadow tables; neither is a plain table
+	// whose triggers or defaults need compiling.
+	virtual := make(map[string]bool)
+	for _, table := range tables {
+		if vtabs[table] {
+			virtual[table] = true
+		}
+	}
+	shadow := func(table string) bool {
+		for v := range virtual {
+			for _, suffix := range []string{"_data", "_idx", "_content", "_docsize", "_config"} {
+				if strings.EqualFold(table, v+suffix) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for _, table := range tables {
 		name := quotedIdentifier(table)
+		if virtual[table] || shadow(table) {
+			continue
+		}
 		if !p.managed[strings.ToLower(table)] {
-			for _, q := range []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name} {
+			queries := []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name}
+			// Compile UPDATE triggers, including UPDATE OF column triggers.
+			if set, err := updateAllColumns(ctx, conn, name); err != nil {
+				return p.sqlError(err)
+			} else if set != "" {
+				queries = append(queries, "EXPLAIN UPDATE "+name+" SET "+set)
+			}
+			for _, q := range queries {
 				if err := prepare(q); err != nil {
 					return err
 				}
@@ -323,4 +377,36 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		}
 	}
 	return nil
+}
+
+// updateAllColumns returns "a"="a", ... for every stored column so an EXPLAIN
+// UPDATE compiles every UPDATE trigger, including UPDATE OF triggers.
+func updateAllColumns(ctx context.Context, conn *sql.Conn, table string) (string, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_xinfo("+table+")")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return "", err
+	}
+	var set []string
+	for rows.Next() {
+		values := make([]any, len(cols))
+		targets := make([]any, len(cols))
+		for i := range values {
+			targets[i] = &values[i]
+		}
+		if err := rows.Scan(targets...); err != nil {
+			return "", err
+		}
+		name, _ := values[1].(string)
+		hidden, _ := values[len(values)-1].(int64)
+		if hidden == 0 && name != "" {
+			q := quotedIdentifier(name)
+			set = append(set, q+"="+q)
+		}
+	}
+	return strings.Join(set, ","), rows.Err()
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -221,6 +222,12 @@ func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy,
 	return StatementResult{ExecResult: &result}, nil
 }
 
+var triggerHead = regexp.MustCompile(`(?i)^CREATE\s+TRIGGER\s`)
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c|0x20 >= 'a' && c|0x20 <= 'z'
+}
+
 func validateSQLStatement(st TransactionStatement) error {
 	if len(st.SQL) > MaxSQLBytes || len(st.Params) > MaxSQLParams {
 		return domain.NewError(domain.ErrSQLLimitExceeded, 413, "SQL text or parameter count exceeds limit")
@@ -241,9 +248,33 @@ func validateSQLStatement(st TransactionStatement) error {
 	if q == "" || strings.ContainsRune(q, 0) {
 		return domain.NewError(domain.ErrInvalidRequest, 400, "SQL statement is empty or contains NUL")
 	}
+	// CREATE TRIGGER is one statement whose BEGIN...END body holds ';'. Track the
+	// body by words outside quotes: CASE opens an END, the body's END closes it.
+	trigger := triggerHead.MatchString(q)
+	depth, body := 0, false
+	word := func(i int) (string, int) {
+		j := i
+		for j < len(q) && (q[j] == '_' || q[j] >= '0' && q[j] <= '9' || q[j]|0x20 >= 'a' && q[j]|0x20 <= 'z') {
+			j++
+		}
+		return strings.ToUpper(q[i:j]), j
+	}
 	var quote byte
 	for i := 0; i < len(q); i++ {
 		c := q[i]
+		if trigger && quote == 0 && (c == '_' || c|0x20 >= 'a' && c|0x20 <= 'z') && (i == 0 || !isWordByte(q[i-1])) {
+			w, j := word(i)
+			switch {
+			case w == "BEGIN" && !body:
+				body, depth = true, 1
+			case w == "CASE" && body && depth > 0:
+				depth++
+			case w == "END" && body && depth > 0:
+				depth--
+			}
+			i = j - 1
+			continue
+		}
 		if quote != 0 {
 			if c == quote {
 				if quote != ']' && i+1 < len(q) && q[i+1] == quote {
@@ -262,6 +293,9 @@ func validateSQLStatement(st TransactionStatement) error {
 		case '$', '@', ':', '#':
 			return domain.NewError(domain.ErrSQLForbidden, 400, "only positional SQL parameters are accepted")
 		case ';':
+			if trigger && body && depth > 0 {
+				continue
+			}
 			if i != len(q)-1 {
 				return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
 			}
