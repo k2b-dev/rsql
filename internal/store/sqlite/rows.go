@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -722,6 +723,9 @@ type InsertOptions struct {
 	Resolution  string
 	IncludeRows bool
 	IncludeIDs  bool
+	// StatementTimeout bounds each write statement, including the triggers it
+	// fires; 0 means no bound.
+	StatementTimeout time.Duration
 }
 
 // InsertResult describes a completed insert batch.
@@ -815,31 +819,37 @@ func InsertRowsWithOptions(db *sql.DB, table string, rowsIn []map[string]any, op
 				return InsertResult{}, err
 			}
 
+			ctx, cancel := statementContext(options.StatementTimeout)
 			if needIDs {
-				rows, err := tx.Query(stmt, args...)
+				rows, err := tx.QueryContext(ctx, stmt, args...)
 				if err != nil {
+					cancel()
 					return InsertResult{}, fmt.Errorf("insert rows: %w", err)
 				}
 				for rows.Next() {
 					var id int64
 					if err := rows.Scan(&id); err != nil {
 						rows.Close()
+						cancel()
 						return InsertResult{}, fmt.Errorf("scan inserted id: %w", err)
 					}
 					if id != 0 {
 						result.IDs = append(result.IDs, id)
 					}
 				}
-				if err := rows.Close(); err != nil {
-					return InsertResult{}, fmt.Errorf("close inserted ids: %w", err)
+				closeErr, iterErr := rows.Close(), rows.Err()
+				cancel()
+				if closeErr != nil {
+					return InsertResult{}, fmt.Errorf("close inserted ids: %w", closeErr)
 				}
-				if err := rows.Err(); err != nil {
-					return InsertResult{}, fmt.Errorf("iterate inserted ids: %w", err)
+				if iterErr != nil {
+					return InsertResult{}, fmt.Errorf("iterate inserted ids: %w", iterErr)
 				}
 				continue
 			}
 
-			execResult, err := tx.Exec(stmt, args...)
+			execResult, err := tx.ExecContext(ctx, stmt, args...)
+			cancel()
 			if err != nil {
 				return InsertResult{}, fmt.Errorf("insert rows: %w", err)
 			}
@@ -1248,6 +1258,18 @@ func BulkDeleteRows(db *sql.DB, table string, where string, whereArgs []any, pre
 type MutationOptions struct {
 	IncludeRows bool
 	IncludeIDs  bool
+	// StatementTimeout bounds each write statement, including the triggers it
+	// fires; 0 means no bound.
+	StatementTimeout time.Duration
+}
+
+// statementContext bounds one Row API write the way query_timeout bounds a
+// bound-SQL statement. The driver interrupts SQLite when it expires.
+func statementContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return context.Background(), func() {}
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 // MutationResult describes a completed update or delete.
@@ -1313,7 +1335,9 @@ func UpdateRowsWithOptions(
 		stmt += ` WHERE ` + where
 	}
 
-	res, err := tx.Exec(stmt, args...)
+	ctx, cancel := statementContext(options.StatementTimeout)
+	res, err := tx.ExecContext(ctx, stmt, args...)
+	cancel()
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -1475,7 +1499,9 @@ func DeleteRowsWithOptions(
 	if where != "" {
 		stmt += ` WHERE ` + where
 	}
-	execResult, err := tx.Exec(stmt, whereArgs...)
+	ctx, cancel := statementContext(options.StatementTimeout)
+	execResult, err := tx.ExecContext(ctx, stmt, whereArgs...)
+	cancel()
 	if err != nil {
 		return MutationResult{}, err
 	}
