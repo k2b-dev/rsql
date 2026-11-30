@@ -113,8 +113,22 @@ func TestCollectIdleSkipsBusyNamespaceWithoutBlocking(t *testing.T) {
 // blocking pattern where collectIdle holds the manager mutex across a slow
 // db.Close() and stalls getOrOpen for unrelated namespaces.
 func TestCollectIdleDoesNotBlockOtherNamespaces(t *testing.T) {
-	m := NewManager(Config{IdleTimeout: 10 * time.Millisecond})
+	// The reaper closes "idle" while holding only that handle's lifecycle
+	// lock. Block it inside the close and require another namespace to open
+	// meanwhile: that proves m.mu is free without a wall-clock bound.
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	m := NewManager(Config{IdleTimeout: 10 * time.Millisecond, OnWriteClose: func(name, _ string, _ *sql.DB) {
+		if name == "idle" {
+			once.Do(func() { close(closing) })
+			<-release
+		}
+	}})
 	defer m.Close()
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock() // runs before m.Close, also when the test fails
 
 	idlePath := filepath.Join(t.TempDir(), "idle.db")
 	if err := m.WithWrite("idle", idlePath, func(db *sql.DB) error {
@@ -132,22 +146,26 @@ func TestCollectIdleDoesNotBlockOtherNamespaces(t *testing.T) {
 		m.collectIdle()
 		close(reaperDone)
 	}()
+	<-closing
 
-	// While the reaper runs, opening a *different* namespace must succeed
-	// quickly. Even if the reaper's db.Close() is slow, m.mu must be free.
 	otherPath := filepath.Join(t.TempDir(), "other.db")
-	begin := time.Now()
-	err := m.WithWrite("other", otherPath, func(db *sql.DB) error {
-		_, err := db.Exec(`CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)`)
-		return err
-	})
-	took := time.Since(begin)
-	if err != nil {
-		t.Fatalf("other namespace open: %v", err)
+	opened := make(chan error, 1)
+	go func() {
+		opened <- m.WithWrite("other", otherPath, func(db *sql.DB) error {
+			_, err := db.Exec(`CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)`)
+			return err
+		})
+	}()
+	// The close of "idle" is still blocked here.
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatalf("other namespace open: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("other namespace open waited for the reaper's close")
 	}
-	if took > 100*time.Millisecond {
-		t.Fatalf("other namespace open blocked by reaper: %v", took)
-	}
+	unblock()
 	<-reaperDone
 }
 
