@@ -62,7 +62,9 @@ SQL uses separate connections of its own: one read-write connection under the
 same writer lock and a read-only pool of the namespace read size. They stay
 open with the namespace, so SQLite parses a large schema once per connection,
 not once per request; each request installs its own authorizer, limits, and
-namespace configuration. A read-only namespace does not retain a writer
+namespace configuration. A connection that ran a write closes after that
+request, so connection values such as `last_insert_rowid()` and `changes()`
+never reach another request; the gain applies to reads. A read-only namespace does not retain a writer
 connection. Independent namespaces
 can execute concurrently. This matches SQLite's single-writer model while
 avoiding a server-wide database lock.

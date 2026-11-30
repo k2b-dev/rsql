@@ -115,3 +115,48 @@ func TestReusedSQLConnectionFollowsNamespaceChanges(t *testing.T) {
 		t.Fatal("SQL connection still reads the replaced database")
 	}
 }
+
+// Values SQLite keeps per connection never cross bound-SQL requests: a later
+// request sees neither the previous request's row ID nor its change counts.
+func TestSQLRequestsDoNotShareConnectionCounters(t *testing.T) {
+	svc := newTestService(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "counters"}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(mode string, statements ...string) sqlite.TransactionResult {
+		t.Helper()
+		req := sqlite.TransactionRequest{}
+		for _, s := range statements {
+			req.Statements = append(req.Statements, sqlite.TransactionStatement{SQL: s, Mode: mode})
+		}
+		out, err := svc.Transaction(context.Background(), "counters", req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	run("exec", `CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`, `INSERT INTO t (v) VALUES ('a'), ('b'), ('c')`)
+	counters := `SELECT last_insert_rowid() AS last, changes() AS changes, total_changes() AS total`
+	check := func(label string) {
+		t.Helper()
+		got := (*run("query", counters).Results[0].Data)[0]
+		if got["last"] != int64(0) || got["changes"] != int64(0) || got["total"] != int64(0) {
+			t.Fatalf("%s: connection counters leaked: %v", label, got)
+		}
+	}
+	check("after a write")
+	// A write that targets "the previous request's row" changes nothing.
+	out := run("exec", `UPDATE t SET v = 'x' WHERE id = last_insert_rowid()`)
+	if out.Results[0].Changes != 0 {
+		t.Fatalf("update matched another request's row: %+v", out.Results[0])
+	}
+	check("after a write that changed nothing")
+	run("query", `SELECT count(*) FROM t`)
+	check("after a read")
+	var v string
+	if err := svc.WithNamespaceRead("counters", func(db *sql.DB) error {
+		return db.QueryRow(`SELECT v FROM t WHERE id = 3`).Scan(&v)
+	}); err != nil || v != "c" {
+		t.Fatalf("row 3: %q %v", v, err)
+	}
+}

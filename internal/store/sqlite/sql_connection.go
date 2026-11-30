@@ -16,7 +16,9 @@ import (
 // file. Raw SQL never runs on a CRUD connection. A pooled SQL connection keeps
 // SQLite's parsed schema between requests; each request installs its own
 // policy, limits and namespace configuration (acquireSQLConnection) and
-// removes its policy when it ends.
+// removes its policy when it ends. A connection that ran a write is closed
+// after that request, so per-connection values such as last_insert_rowid()
+// never reach another request.
 func OpenSQLPool(path string, readOnly bool, conns int) (*sql.DB, error) {
 	file := &url.URL{Scheme: "file", Path: path}
 	dsn := file.String() + "?_defensive=true&_pragma=trusted_schema(OFF)&_pragma=temp_store(FILE)&_pragma=busy_timeout(1000)"
