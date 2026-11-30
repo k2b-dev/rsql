@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -53,11 +54,13 @@ func validateImportedSchema(ctx context.Context, db *sql.DB, path string) error 
 	return validateSQLSchema(ctx, conn, policy)
 }
 
-// asImportError reports any failure while reading the uploaded schema as an
-// invalid upload: the file decides what these queries meet.
+// asImportError classifies a failure while validating an upload. SQLite
+// errors that the file's content causes make the upload invalid (400);
+// everything else (busy, I/O, memory, interrupt, cancellation) stays a server
+// error with its cause.
 func asImportError(err error) error {
 	var e *domain.Error
-	if err == nil || errors.As(err, &e) {
+	if err == nil || errors.As(err, &e) || !IsInvalidFileError(err) {
 		return err
 	}
 	return importRejected("schema check failed: " + err.Error())
@@ -247,9 +250,16 @@ func replayDefinitions(ctx context.Context, definitions []string) error {
 	}
 	defer func() { _ = setSQLAuthorizer(conn, nil) }()
 	for _, definition := range definitions {
+		// The driver runs every statement of a string; replay exactly one.
+		if err := frameSQLStatement(definition); err != nil {
+			return importRejected("schema definition is not one statement")
+		}
 		if _, err := conn.ExecContext(ctx, definition); err != nil {
 			if policy.denied {
 				return policy.sqlError(err)
+			}
+			if !IsInvalidFileError(err) {
+				return fmt.Errorf("replay imported schema: %w", err)
 			}
 			return importRejected("schema definition does not apply: " + err.Error())
 		}
@@ -284,6 +294,9 @@ func generatedShadowObjects(ctx context.Context, virtualTables []string) (map[st
 	db.SetMaxOpenConns(1)
 	for _, definition := range virtualTables {
 		if _, err := db.ExecContext(ctx, definition); err != nil {
+			if !IsInvalidFileError(err) {
+				return nil, fmt.Errorf("rebuild imported FTS5 table: %w", err)
+			}
 			return nil, importRejected("FTS5 table does not apply: " + err.Error())
 		}
 	}

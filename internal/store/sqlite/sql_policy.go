@@ -491,6 +491,11 @@ var (
 // is an application table. FTS5 reads that table on later queries without
 // the authorizer's statement context, so it is checked once here.
 func validateFTS5Definition(definition string) error {
+	// One statement only: the definition may be executed again (import
+	// rebuild), and the driver runs every statement of a string.
+	if err := frameSQLStatement(definition); err != nil {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "an FTS5 definition must be one statement")
+	}
 	m := fts5Definition.FindStringSubmatch(strings.TrimSpace(definition))
 	if m == nil {
 		return domain.NewError(domain.ErrSQLForbidden, 400, "only FTS5 virtual tables are supported")
