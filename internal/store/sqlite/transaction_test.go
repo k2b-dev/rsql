@@ -223,3 +223,25 @@ func TestSQLAddColumnToCheckedTables(t *testing.T) {
 		}
 	}
 }
+
+// Query-mode transaction entries are checked by the authorizer only, like the
+// read route: functions and literals named like SQL keywords are values.
+func TestTransactionQueryModeAcceptsKeywordNamedFunctions(t *testing.T) {
+	_, path := openTestDB(t)
+	req := TransactionRequest{Statements: []TransactionStatement{
+		{SQL: `CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)`},
+		{SQL: `INSERT INTO people (name) VALUES ('Ada')`},
+		{SQL: `SELECT replace(name, 'A', 'E') AS name, 'delete; drop' AS text FROM people`, Mode: "query"},
+		{SQL: `UPDATE people SET name = replace(name, 'A', 'O') RETURNING name`, Mode: "query"},
+	}}
+	out, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := (*out.Results[2].Data)[0]; got["name"] != "Eda" || got["text"] != "delete; drop" {
+		t.Fatalf("query-mode replace(): %+v", got)
+	}
+	if got := (*out.Results[3].Data)[0]; got["name"] != "Oda" {
+		t.Fatalf("RETURNING replace(): %+v", got)
+	}
+}
