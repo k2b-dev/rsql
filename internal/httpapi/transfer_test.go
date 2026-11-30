@@ -50,6 +50,10 @@ func newTransferServerWith(t *testing.T, maxImport int64, timeout time.Duration,
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.ReadTimeout = timeout
 	srv.Config.WriteTimeout = timeout
+	// As in production (idle-timeout-ms): without it Go applies ReadTimeout to
+	// the keep-alive wait that starts while a slow client still drains the
+	// last response bytes.
+	srv.Config.IdleTimeout = time.Minute
 	if http2 {
 		srv.EnableHTTP2 = true
 		srv.StartTLS()
