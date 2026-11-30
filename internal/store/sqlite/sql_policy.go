@@ -14,10 +14,14 @@ import (
 
 type sqlPolicy struct {
 	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
-	changes                                                                        map[string]bool
-	existing                                                                       map[string]bool
-	managed                                                                        map[string]bool
-	managedSQL                                                                     map[string]string
+	// importing validates an uploaded file: every table compiles, and rsql's
+	// FTS indexes (checked by text first) may write and read their tables.
+	importing   bool
+	importedFTS map[string]bool
+	changes     map[string]bool
+	existing    map[string]bool
+	managed     map[string]bool
+	managedSQL  map[string]string
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
@@ -63,6 +67,10 @@ func sqlObject(name string) bool {
 
 func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, source string) driver.AuthorizerReturnCode {
 	if p.internalWrite && a == "_schema_log" && action == driver.AuthInsert {
+		return driver.AuthorizerOK
+	}
+	if p.importing && (source != "" && action == driver.AuthInsert && ftsIndexTrigger(source, a) ||
+		source == "" && action == driver.AuthRead && p.importedFTS[ftsShadowOwner(a)]) {
 		return driver.AuthorizerOK
 	}
 	allow := false
@@ -199,6 +207,16 @@ func ftsIndexTrigger(trigger, index string) bool {
 		}
 	}
 	return false
+}
+
+// ftsShadowOwner returns the FTS5 table that owns a shadow table name.
+func ftsShadowOwner(name string) string {
+	for _, suffix := range []string{"_data", "_idx", "_content", "_docsize", "_config"} {
+		if owner, ok := strings.CutSuffix(name, suffix); ok {
+			return owner
+		}
+	}
+	return ""
 }
 
 // internalTables are rsql's own tables; nothing but rsql writes them.
@@ -390,7 +408,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if kinds[table] == "virtual" || kinds[table] == "shadow" {
 			continue
 		}
-		if !p.managed[strings.ToLower(table)] {
+		if !p.managed[strings.ToLower(table)] || p.importing {
 			// Compiling each write compiles its triggers; SET of every stored
 			// column also compiles UPDATE OF triggers.
 			set, err := assignEveryColumn(ctx, conn, name)
@@ -481,6 +499,11 @@ var (
 // is an application table. FTS5 reads that table on later queries without
 // the authorizer's statement context, so it is checked once here.
 func validateFTS5Definition(definition string) error {
+	// One statement only: the definition may be executed again (import
+	// rebuild), and the driver runs every statement of a string.
+	if err := frameSQLStatement(definition); err != nil {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "an FTS5 definition must be one statement")
+	}
 	m := fts5Definition.FindStringSubmatch(strings.TrimSpace(definition))
 	if m == nil {
 		return domain.NewError(domain.ErrSQLForbidden, 400, "only FTS5 virtual tables are supported")

@@ -236,9 +236,14 @@ func validateSQLStatement(st TransactionStatement) error {
 			return domain.NewError(domain.ErrInvalidRequest, 400, "SQL parameters must be scalar values")
 		}
 	}
-	// This is only statement framing. Authorization is SQLite's responsibility.
-	// Quoted semicolons are values, while comments and multiple statements are rejected.
-	q := strings.TrimSpace(st.SQL)
+	return frameSQLStatement(st.SQL)
+}
+
+// frameSQLStatement checks that q is exactly one statement. This is only
+// statement framing; authorization is SQLite's responsibility. Quoted
+// semicolons are values, while comments and multiple statements are rejected.
+func frameSQLStatement(sql string) error {
+	q := strings.TrimSpace(sql)
 	if q == "" || strings.ContainsRune(q, 0) {
 		return domain.NewError(domain.ErrInvalidRequest, 400, "SQL statement is empty or contains NUL")
 	}
