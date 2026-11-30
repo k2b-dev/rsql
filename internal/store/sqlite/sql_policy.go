@@ -115,6 +115,13 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 		if allow {
 			p.recordSchema(b)
 		}
+	case driver.AuthCreateTrigger, driver.AuthDropTrigger:
+		// a is the trigger, b its table. SQLite compiles a body under this same
+		// policy; validateSQLSchema compiles every body before commit.
+		allow = sqlObject(a) && sqlObject(b) && !p.managed[strings.ToLower(b)]
+		if allow {
+			p.recordSchema(b)
+		}
 	case driver.AuthAlterTable:
 		allow = a == "main" && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		if allow {
@@ -133,13 +140,57 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 			allow = p.alter && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		}
 		// Attach/detach (including VACUUM INTO), transaction control, TEMP objects,
-		// triggers, virtual tables, ANALYZE and every unknown operation fail closed.
+		// virtual tables, ANALYZE and every unknown operation fail closed.
 	}
 	if !allow {
 		return p.deny()
 	}
 	return driver.AuthorizerOK
 }
+
+// authorizeStoredBody guards pooled namespace connections. rsql's own
+// statements run unchanged; SQL compiled from a stored trigger or view body
+// (source names it) gets the bound-SQL rules on every connection, so a body
+// that reached the file without that policy cannot touch internal objects.
+// rsql's FTS index triggers (<index>_ai, _ad, _au) may write their index.
+func authorizeStoredBody(action driver.AuthorizerActionCode, a, b, db, source string) driver.AuthorizerReturnCode {
+	if source == "" {
+		return driver.AuthorizerOK
+	}
+	if db != "" && db != "main" {
+		return driver.AuthorizerDeny
+	}
+	allow := false
+	switch action {
+	case driver.AuthSelect, driver.AuthRecursive:
+		allow = true
+	case driver.AuthFunction:
+		allow = sqlFunctions[strings.ToLower(b)]
+	case driver.AuthRead:
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema"
+	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
+		allow = sqlObject(a) || action == driver.AuthInsert && ftsIndexTrigger(source, a)
+	}
+	if !allow {
+		return driver.AuthorizerDeny
+	}
+	return driver.AuthorizerOK
+}
+
+func ftsIndexTrigger(trigger, index string) bool {
+	if internalTables[index] {
+		return false
+	}
+	for _, suffix := range []string{"_ai", "_ad", "_au"} {
+		if trigger == index+suffix {
+			return true
+		}
+	}
+	return false
+}
+
+// internalTables are rsql's own tables; nothing but rsql writes them.
+var internalTables = map[string]bool{"_meta": true, "_schema_log": true}
 
 func (p *sqlPolicy) deny() driver.AuthorizerReturnCode { p.denied = true; return driver.AuthorizerDeny }
 func (p *sqlPolicy) recordSchema(table string) {
@@ -229,6 +280,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		return p.sqlError(err)
 	}
 	var tables, views []string
+	var triggers [][2]string
 	seen := make(map[string]bool)
 	for rows.Next() {
 		var typ, name, owner, definition string
@@ -241,6 +293,9 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if (managed && definition != original) || (!managed && p.managed[strings.ToLower(owner)]) {
 			rows.Close()
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot change structured schema definitions")
+		}
+		if typ == "trigger" && !managed {
+			triggers = append(triggers, [2]string{name, owner})
 		}
 		if typ != "table" && typ != "view" {
 			continue
@@ -297,10 +352,24 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return err
 		}
 	}
+	// INSTEAD OF triggers would compile only for writes to their view.
+	for _, trigger := range triggers {
+		for _, view := range views {
+			if strings.EqualFold(trigger[1], view) {
+				return domain.NewError(domain.ErrSQLForbidden, 400, "triggers on views are not supported")
+			}
+		}
+	}
 	for _, table := range tables {
 		name := quotedIdentifier(table)
 		if !p.managed[strings.ToLower(table)] {
-			for _, q := range []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name} {
+			// Compiling each write compiles its triggers; SET of every stored
+			// column also compiles UPDATE OF triggers.
+			set, err := assignEveryColumn(ctx, conn, name)
+			if err != nil {
+				return p.sqlError(err)
+			}
+			for _, q := range []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name, "EXPLAIN UPDATE " + name + " SET " + set} {
 				if err := prepare(q); err != nil {
 					return err
 				}
@@ -331,4 +400,27 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		}
 	}
 	return nil
+}
+
+// assignEveryColumn returns "a"="a",... for every column an UPDATE may set;
+// generated columns are excluded (table_xinfo hidden 2 and 3).
+func assignEveryColumn(ctx context.Context, conn *sql.Conn, quotedTable string) (string, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_xinfo("+quotedTable+")")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var set []string
+	for rows.Next() {
+		var cid, notNull, pk, hidden int
+		var column string
+		var typ, dflt any
+		if err := rows.Scan(&cid, &column, &typ, &notNull, &dflt, &pk, &hidden); err != nil {
+			return "", err
+		}
+		if hidden == 0 {
+			set = append(set, quotedIdentifier(column)+"="+quotedIdentifier(column))
+		}
+	}
+	return strings.Join(set, ","), rows.Err()
 }

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"github.com/k2b-dev/rsql/internal/store/sqlite"
 )
 
 // Config configures namespace manager lifecycle behavior.
@@ -280,7 +280,7 @@ func (m *Manager) readPool(h *handle) (*sql.DB, error) {
 	}
 
 	dsn := h.path + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(sqlite.NamespaceDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open namespace read pool: %w", err)
 	}
@@ -307,7 +307,7 @@ func (m *Manager) writePool(h *handle) (*sql.DB, error) {
 	}
 
 	dsn := h.path + "?_pragma=busy_timeout(5000)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(sqlite.NamespaceDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open namespace write pool: %w", err)
 	}
