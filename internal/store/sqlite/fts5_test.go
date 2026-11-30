@@ -1,0 +1,87 @@
+package sqlite
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/k2b-dev/rsql/internal/domain"
+)
+
+func TestSQLApplicationFTS5(t *testing.T) {
+	db, path := openTestDB(t)
+	if err := CreateTableOrView(db, domain.TableCreateRequest{Type: "table", Name: "people", Columns: []domain.ColumnDefinition{{Name: "name", Type: "text"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSQL(t, path,
+		`CREATE TABLE note (id INTEGER PRIMARY KEY, body TEXT, created_at TEXT, updated_at TEXT) STRICT`,
+		`CREATE VIRTUAL TABLE note_search USING fts5(body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2')`,
+		`CREATE TRIGGER note_search_insert AFTER INSERT ON note BEGIN INSERT INTO note_search (rowid, body) VALUES (NEW.id, NEW.body); END`,
+		`CREATE TRIGGER note_search_delete AFTER DELETE ON note BEGIN DELETE FROM note_search WHERE rowid = OLD.id; END`,
+		`CREATE VIRTUAL TABLE note_copy USING fts5(body, content=note, content_rowid=id)`,
+		`CREATE VIRTUAL TABLE people_copy USING fts5(name, content="people")`,
+		`CREATE VIRTUAL TABLE IF NOT EXISTS plain USING fts5(title, body)`,
+		`INSERT INTO note (body) VALUES ('Kaffee und Kuchen')`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	// Row API writes keep the index current through the application trigger.
+	if _, _, err := InsertRows(db, "note", []map[string]any{{"body": "Café am Morgen"}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), TransactionRequest{Statements: []TransactionStatement{
+		{SQL: `SELECT rowid, bm25(note_search) AS rank FROM note_search WHERE note_search MATCH ? ORDER BY rank`, Params: []any{"cafe"}, Mode: "query"},
+		{SQL: `SELECT highlight(plain, 1, '[', ']') AS h, snippet(plain, 1, '[', ']', '…', 4) AS s FROM plain WHERE plain MATCH ?`, Params: []any{"tee"}, Mode: "query"},
+		{SQL: `INSERT INTO plain (title, body) VALUES ('t', 'Tee')`},
+		{SQL: `SELECT highlight(plain, 1, '[', ']') AS h FROM plain WHERE plain MATCH ?`, Params: []any{"tee"}, Mode: "query"},
+		{SQL: `SELECT count(*) AS n FROM note_search WHERE note_search MATCH 'kuchen'`, Mode: "query"},
+		{SQL: `PRAGMA data_version`, Mode: "query"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := *out.Results[0].Data; len(hits) != 1 || hits[0]["rowid"] != int64(2) {
+		t.Fatalf("diacritics search: %+v", hits)
+	}
+	if h := *out.Results[3].Data; len(h) != 1 || h[0]["h"] != "[Tee]" {
+		t.Fatalf("highlight: %+v", h)
+	}
+	if n := (*out.Results[4].Data)[0]["n"]; n != int64(1) {
+		t.Fatalf("contentless search: %v", n)
+	}
+	// Legacy read-only queries can search too.
+	if _, err := ExecuteReadOnlyContext(context.Background(), path, sqlTestConfig(), QueryRequest{SQL: `SELECT rowid FROM note_search WHERE note_search MATCH ?`, Params: []any{"kaffee"}}); err != nil {
+		t.Fatalf("read-only search: %v", err)
+	}
+	if err := runSQL(t, path, `DELETE FROM note WHERE id = 1`, `DROP TABLE note_copy`, `DROP TABLE plain`); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE VIRTUAL TABLE geo USING rtree(id, a, b)`,
+		`CREATE VIRTUAL TABLE vocab USING fts5vocab(note_search, 'row')`,
+		`CREATE VIRTUAL TABLE _search USING fts5(body)`,
+		`CREATE VIRTUAL TABLE temp.search USING fts5(body)`,
+		`CREATE VIRTUAL TABLE people USING fts5(body)`,
+		`CREATE VIRTUAL TABLE leak1 USING fts5(metadata_json, content='_meta')`,
+		`CREATE VIRTUAL TABLE leak2 USING fts5(metadata_json, content="_meta")`,
+		"CREATE VIRTUAL TABLE leak3 USING fts5(metadata_json, content=`_meta`)",
+		`CREATE VIRTUAL TABLE leak4 USING fts5(metadata_json, content=[_meta])`,
+		`CREATE VIRTUAL TABLE leak5 USING fts5(metadata_json, CONTENT = _meta)`,
+		`CREATE VIRTUAL TABLE leak6 USING fts5(detail_json, content='_schema_log')`,
+		`CREATE VIRTUAL TABLE leak7 USING fts5(sql, content='sqlite_schema')`,
+		`CREATE VIRTUAL TABLE leak8 USING fts5(name, content='_fts_people')`,
+		`INSERT INTO note_search_data VALUES (99, x'00')`,
+		`DROP TABLE note_search_data`,
+		`SELECT fts5(?)`,
+		`PRAGMA table_list`,
+	} {
+		err := runSQL(t, path, q)
+		var e *domain.Error
+		if !errors.As(err, &e) || err == nil {
+			t.Errorf("FTS5 statement accepted: %s: %v", q, err)
+		}
+	}
+	if err := runSQL(t, path, `DROP TRIGGER note_search_insert`, `DROP TRIGGER note_search_delete`, `DROP TABLE note_search`); err != nil {
+		t.Fatal(err)
+	}
+}
