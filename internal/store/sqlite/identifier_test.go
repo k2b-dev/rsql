@@ -17,7 +17,11 @@ func TestRowWritesKeepRequestKeysOutOfSQL(t *testing.T) {
 	if _, _, err := InsertRows(db, "people", []map[string]any{{"name": "Ada", hostile: "x"}}, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := UpdateRowByID(db, "people", int64(1), map[string]any{"name": "Grace", hostile: "x"}, ""); err != nil {
+	// Insert drops unknown keys; update rejects them.
+	if _, err := UpdateRowByID(db, "people", int64(1), map[string]any{"name": "Eve", hostile: "x"}, ""); err == nil {
+		t.Fatal("update accepted a key that is not an identifier")
+	}
+	if _, err := UpdateRowByID(db, "people", int64(1), map[string]any{"name": "Grace"}, ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, table := range []string{`people"; DROP TABLE people; --`, `people WHERE 1`, `_meta`} {
