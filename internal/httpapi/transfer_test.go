@@ -28,6 +28,10 @@ func newTransferServer(t *testing.T, maxImport int64) (*httptest.Server, *servic
 }
 
 func newTransferServerWithTimeout(t *testing.T, maxImport int64, timeout time.Duration) (*httptest.Server, *service.Service) {
+	return newTransferServerWith(t, maxImport, timeout, false)
+}
+
+func newTransferServerWith(t *testing.T, maxImport int64, timeout time.Duration, http2 bool) (*httptest.Server, *service.Service) {
 	t.Helper()
 	svc, err := service.New(t.TempDir(), 0, 128, 1)
 	if err != nil {
@@ -46,7 +50,12 @@ func newTransferServerWithTimeout(t *testing.T, maxImport int64, timeout time.Du
 	srv := httptest.NewUnstartedServer(h)
 	srv.Config.ReadTimeout = timeout
 	srv.Config.WriteTimeout = timeout
-	srv.Start()
+	if http2 {
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+	} else {
+		srv.Start()
+	}
 	t.Cleanup(srv.Close)
 	for _, name := range []string{"source", "target"} {
 		if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: name}); err != nil {
@@ -183,12 +192,25 @@ func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
 }
 
 func TestEventStreamOutlastsRequestTimeouts(t *testing.T) {
-	srv, svc := newTransferServer(t, 1<<30)
+	for _, http2 := range []bool{false, true} {
+		t.Run(map[bool]string{false: "http1", true: "http2"}[http2], func(t *testing.T) {
+			testEventStreamOutlastsRequestTimeouts(t, http2)
+		})
+	}
+}
+
+// Under HTTP/2 a write deadline left armed after a message resets the stream
+// while it waits for the next one; it must cover only each write and flush.
+func testEventStreamOutlastsRequestTimeouts(t *testing.T, http2 bool) {
+	srv, svc := newTransferServerWith(t, 1<<30, transferTimeout, http2)
 	resp, err := srv.Client().Do(authorized(must(http.NewRequest(http.MethodGet, srv.URL+"/v1/source/subscribe?tables=items", nil))))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
+	if http2 && resp.ProtoMajor != 2 {
+		t.Fatalf("protocol %s, want HTTP/2", resp.Proto)
+	}
 	lines := make(chan string, 16)
 	go func() {
 		scanner := bufio.NewScanner(resp.Body)

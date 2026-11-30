@@ -796,15 +796,21 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		writeError(w, http.StatusInternalServerError, "internal_error", "streaming not supported")
 		return
 	}
-	// The stream stays open until the client leaves; each write must progress.
+	// The stream stays open until the client leaves. Each message (write and
+	// flush) must finish within the write timeout; between messages no write
+	// deadline is armed, since HTTP/2 would reset an idle stream on expiry.
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Time{})
-	w = progressWriter{w, rc, h.writeTimeout}
+	send := func(message string) {
+		extendWrite(rc, h.writeTimeout)
+		_, _ = io.WriteString(w, message)
+		flusher.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 
 	// Flush headers immediately so clients can start consuming the stream
 	// before the first data event arrives.
-	_, _ = io.WriteString(w, ": connected\n\n")
-	flusher.Flush()
+	send(": connected\n\n")
 
 	keepAlive := time.NewTicker(25 * time.Second)
 	defer keepAlive.Stop()
@@ -814,8 +820,7 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		case <-r.Context().Done():
 			return
 		case <-keepAlive.C:
-			_, _ = io.WriteString(w, ": keep-alive\n\n")
-			flusher.Flush()
+			send(": keep-alive\n\n")
 		case event, ok := <-ch:
 			if !ok {
 				return
@@ -824,9 +829,7 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\n", event.Action)
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-			flusher.Flush()
+			send(fmt.Sprintf("event: %s\ndata: %s\n\n", event.Action, payload))
 		}
 	}
 }
