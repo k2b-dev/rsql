@@ -13,10 +13,13 @@ import (
 
 type sqlPolicy struct {
 	control, checking, dml, insert, schema, denied, internalWrite, readOnly bool
-	changes                                                                 map[string]bool
-	existing                                                                map[string]bool
-	managed                                                                 map[string]bool
-	managedSQL                                                              map[string]string
+	// dirty records that an authorized statement may have left state on the
+	// connection (row IDs, change counts, rebuilt indexes); the pool retires it.
+	dirty      bool
+	changes    map[string]bool
+	existing   map[string]bool
+	managed    map[string]bool
+	managedSQL map[string]string
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
@@ -129,6 +132,13 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	}
 	if !allow {
 		return p.deny()
+	}
+	switch action {
+	case driver.AuthSelect, driver.AuthRecursive, driver.AuthRead, driver.AuthFunction, driver.AuthPragma, driver.AuthTransaction:
+	default:
+		if !p.checking {
+			p.dirty = true
+		}
 	}
 	return driver.AuthorizerOK
 }

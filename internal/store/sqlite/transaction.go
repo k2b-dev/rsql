@@ -112,9 +112,10 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 	discard := false
 	defer func() {
 		// last_insert_rowid(), changes() and total_changes() belong to the
-		// connection. Only a connection that never ran a write serves the next
-		// request; any authorized write, even a failed one, retires it.
-		release(discard || len(policy.changes) > 0)
+		// connection. Only a connection on which nothing but reads was
+		// authorized serves the next request; anything else, even a failed
+		// statement, retires it.
+		release(discard || policy.dirty)
 	}()
 	control := func(ctx context.Context, command string) error {
 		policy.control = true
