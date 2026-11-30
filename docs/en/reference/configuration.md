@@ -5,7 +5,7 @@ section: Operations
 order: 170
 description: Configure rsql through Cobra flags, environment variables, and dotenv files.
 tags: [configuration, cobra, viper]
-updated: 2026-07-27
+updated: 2026-11-30
 ---
 
 # Configuration
@@ -33,6 +33,7 @@ variables use uppercase names and replace hyphens with underscores.
 | `--write-timeout-ms` | `RSQL_WRITE_TIMEOUT_MS` | `15000` |
 | `--idle-timeout-ms` | `RSQL_IDLE_TIMEOUT_MS` | `120000` |
 | `--shutdown-timeout-ms` | `RSQL_SHUTDOWN_TIMEOUT_MS` | `10000` |
+| `--max-import-bytes` | `RSQL_MAX_IMPORT_BYTES` | `8589934592` (8 GiB) |
 | `--pprof-enabled` | `RSQL_PPROF_ENABLED` | `false` |
 | `--pprof-listen` | `RSQL_PPROF_LISTEN` | `127.0.0.1:6060` |
 
@@ -45,6 +46,16 @@ required network boundary.
 `max-open-namespaces` is a soft retention bound. Active handles are never
 evicted, but excess non-busy handles are closed by a bounded clock-style pass.
 Higher values require more memory and file descriptors for SQLite pools.
+
+`read-timeout-ms` and `write-timeout-ms` bound a whole request. Database
+imports, database exports, and event streams can take longer: for them, each
+read or write must progress within that timeout instead. A client that stalls
+longer is disconnected.
+
+`max-import-bytes` bounds one uploaded database or CSV file; a larger upload
+fails with `413`, `import_too_large`. Set `0` to remove the bound. A namespace
+`max_db_size` also limits database imports. Database uploads stream to a
+temporary file next to the namespace database.
 
 `namespace-read-connections` limits concurrent reads inside each open
 namespace. Keep the default of `1` for large multi-tenant fleets. Increase it

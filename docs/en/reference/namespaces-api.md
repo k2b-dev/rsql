@@ -5,7 +5,7 @@ section: API Reference
 order: 120
 description: Provision, configure, copy, import, export, and delete databases.
 tags: [api, namespaces, control-plane]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Namespace API
@@ -142,6 +142,9 @@ curl -X POST \
   -F 'file=@contacts.csv'
 ```
 
-The multipart parser keeps up to 64 MiB in memory and may spill larger parts to
-temporary files. Database import validates the uploaded SQLite file and quota
+The `file` part streams to a temporary file next to the namespace database;
+CSV rows are read into memory before insertion. Uploads above
+`max-import-bytes` fail with `413`, `import_too_large`. The request is bounded
+by progress, not by its total duration: each read must arrive within
+`read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.

@@ -26,6 +26,7 @@ type Config struct {
 	WriteTimeout         time.Duration
 	IdleTimeout          time.Duration
 	ShutdownTimeout      time.Duration
+	MaxImportBytes       int64
 }
 
 // NewViper creates a Viper instance configured for rsql flags and env variables.
@@ -59,6 +60,7 @@ func BindServeFlags(flags *pflag.FlagSet) {
 	flags.Int("write-timeout-ms", 15000, "HTTP write timeout in milliseconds")
 	flags.Int("idle-timeout-ms", 120000, "HTTP idle timeout in milliseconds")
 	flags.Int("shutdown-timeout-ms", 10000, "Graceful shutdown timeout in milliseconds")
+	flags.Int64("max-import-bytes", 8<<30, "Largest accepted import upload in bytes (0 = no limit)")
 }
 
 // Load creates a Config from Viper values.
@@ -72,6 +74,7 @@ func Load(v *viper.Viper) (Config, error) {
 		LogLevel:           strings.ToLower(v.GetString("log-level")),
 		MaxOpenNamespaces:  v.GetInt("max-open-namespaces"),
 		NamespaceReadConns: v.GetInt("namespace-read-connections"),
+		MaxImportBytes:     v.GetInt64("max-import-bytes"),
 	}
 
 	var err error
@@ -124,6 +127,9 @@ func (c Config) Validate() error {
 	if c.NamespaceReadConns < 1 {
 		return fmt.Errorf("namespace-read-connections must be >= 1")
 	}
+	if c.MaxImportBytes < 0 {
+		return fmt.Errorf("max-import-bytes must be >= 0")
+	}
 	return nil
 }
 
@@ -149,5 +155,6 @@ func (c Config) Redacted() map[string]any {
 		"write_timeout":              c.WriteTimeout.String(),
 		"idle_timeout":               c.IdleTimeout.String(),
 		"shutdown_timeout":           c.ShutdownTimeout.String(),
+		"max_import_bytes":           c.MaxImportBytes,
 	}
 }

@@ -77,6 +77,9 @@ func TestLoadUsesSecureRuntimeDefaults(t *testing.T) {
 	if cfg.MaxOpenNamespaces != 128 {
 		t.Fatalf("unexpected default namespace limit: %d", cfg.MaxOpenNamespaces)
 	}
+	if cfg.MaxImportBytes != 8<<30 {
+		t.Fatalf("unexpected default import limit: %d", cfg.MaxImportBytes)
+	}
 	if cfg.NamespaceReadConns != 1 {
 		t.Fatalf("unexpected default read connection limit: %d", cfg.NamespaceReadConns)
 	}
@@ -124,6 +127,7 @@ func TestValidateRejectsOtherInvalidFields(t *testing.T) {
 	tests := []Config{
 		{Listen: ":8080", DataDir: "data", APIToken: "secret", MaxOpenNamespaces: 0, NamespaceReadConns: 1},
 		{Listen: ":8080", DataDir: "data", APIToken: "secret", MaxOpenNamespaces: 1, NamespaceReadConns: 0},
+		{Listen: ":8080", DataDir: "data", APIToken: "secret", MaxOpenNamespaces: 1, NamespaceReadConns: 1, MaxImportBytes: -1},
 	}
 	for i, cfg := range tests {
 		if err := cfg.Validate(); err == nil {
