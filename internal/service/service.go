@@ -106,7 +106,11 @@ func defaultNamespaceConfig() domain.NamespaceConfig {
 func normalizeNamespaceConfig(cfg domain.NamespaceConfig) (domain.NamespaceConfig, error) {
 	cfg.JournalMode = strings.ToLower(cfg.JournalMode)
 	switch cfg.JournalMode {
-	case "", "delete", "truncate", "persist", "memory", "wal", "off":
+	case "", "delete", "truncate", "persist", "memory", "wal":
+	case "off":
+		// Namespace connections run in SQLite's defensive mode, which ignores
+		// journal_mode=OFF; refuse it instead of silently keeping another mode.
+		return domain.NamespaceConfig{}, domain.NewError(domain.ErrInvalidRequest, 400, "journal_mode off is not supported")
 	default:
 		return domain.NamespaceConfig{}, domain.NewError(domain.ErrInvalidRequest, 400, "invalid journal_mode")
 	}
@@ -493,29 +497,43 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 	return nil
 }
 
+// validateImportDatabase treats the uploaded file as untrusted: its schema is
+// checked before rsql writes the namespace configuration into it.
 func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlite.OpenImportedDatabase(path)
 	if err != nil {
 		return fmt.Errorf("open imported database: %w", err)
 	}
-	db.SetMaxOpenConns(1)
 	defer db.Close()
 
+	// The first statements load the schema. A file SQLite cannot load or
+	// check is an invalid upload, not a server failure.
+	invalid := func(step string, err error) error {
+		if sqlite.IsInvalidFileError(err) {
+			return domain.NewError(domain.ErrValidationFailed, 400, "invalid imported database: "+err.Error())
+		}
+		return fmt.Errorf("%s imported database: %w", step, err)
+	}
 	if _, err := db.Exec("PRAGMA journal_mode = DELETE"); err != nil {
-		return fmt.Errorf("prepare imported database: %w", err)
+		return invalid("prepare", err)
+	}
+	var check string
+	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
+		return invalid("check", err)
+	}
+	if check != "ok" {
+		return fmt.Errorf("invalid imported database: %s", check)
 	}
 	if err := sqlite.EnsureInternalSchema(db); err != nil {
 		return err
 	}
-	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
+	defer cancel()
+	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
 		return err
 	}
-	var check string
-	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
-		return fmt.Errorf("check imported database: %w", err)
-	}
-	if check != "ok" {
-		return fmt.Errorf("invalid imported database: %s", check)
+	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+		return err
 	}
 	storage, err := sqlite.Storage(db, path, cfg.MaxDBSize)
 	if err != nil {

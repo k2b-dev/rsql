@@ -813,20 +813,17 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 			}
 		}
 		colList := strings.Join(req.Columns, ",")
-		if _, err := tx.Exec(`CREATE VIRTUAL TABLE ` + quotedIdentifier(name) + ` USING fts5(` + colList + `, content=` + sqlLiteral(table) + `, content_rowid='id')`); err != nil {
+		vtab, triggers := ftsIndexSQL(name, table, req.Columns)
+		if _, err := tx.Exec(vtab); err != nil {
 			return fmt.Errorf("create fts table: %w", err)
 		}
 		if _, err := tx.Exec(`INSERT INTO ` + quotedIdentifier(name) + ` (rowid, ` + colList + `) SELECT id, ` + colList + ` FROM ` + quotedIdentifier(table)); err != nil {
 			return fmt.Errorf("seed fts table: %w", err)
 		}
-		if _, err := tx.Exec(`CREATE TRIGGER ` + quotedIdentifier(name+"_ai") + ` AFTER INSERT ON ` + quotedIdentifier(table) + ` BEGIN INSERT INTO ` + quotedIdentifier(name) + ` (rowid, ` + colList + `) VALUES (new.id, ` + prefixedList("new.", req.Columns) + `); END;`); err != nil {
-			return fmt.Errorf("create fts insert trigger: %w", err)
-		}
-		if _, err := tx.Exec(`CREATE TRIGGER ` + quotedIdentifier(name+"_ad") + ` AFTER DELETE ON ` + quotedIdentifier(table) + ` BEGIN INSERT INTO ` + quotedIdentifier(name) + `(` + quotedIdentifier(name) + `, rowid, ` + colList + `) VALUES('delete', old.id, ` + prefixedList("old.", req.Columns) + `); END;`); err != nil {
-			return fmt.Errorf("create fts delete trigger: %w", err)
-		}
-		if _, err := tx.Exec(`CREATE TRIGGER ` + quotedIdentifier(name+"_au") + ` AFTER UPDATE ON ` + quotedIdentifier(table) + ` BEGIN INSERT INTO ` + quotedIdentifier(name) + `(` + quotedIdentifier(name) + `, rowid, ` + colList + `) VALUES('delete', old.id, ` + prefixedList("old.", req.Columns) + `); INSERT INTO ` + quotedIdentifier(name) + `(rowid, ` + colList + `) VALUES(new.id, ` + prefixedList("new.", req.Columns) + `); END;`); err != nil {
-			return fmt.Errorf("create fts update trigger: %w", err)
+		for i, kind := range []string{"insert", "delete", "update"} {
+			if _, err := tx.Exec(triggers[i] + ";"); err != nil {
+				return fmt.Errorf("create fts %s trigger: %w", kind, err)
+			}
 		}
 	default:
 		return fmt.Errorf("unsupported index type %q", req.Type)
@@ -837,6 +834,19 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 	}
 
 	return tx.Commit()
+}
+
+// ftsIndexSQL returns the FTS5 table and its insert, delete and update
+// triggers (<name>_ai, _ad, _au) as SQLite stores them. Imports compare
+// stored index objects with this text.
+func ftsIndexSQL(name, table string, cols []string) (string, [3]string) {
+	colList := strings.Join(cols, ",")
+	fts, content := quotedIdentifier(name), quotedIdentifier(table)
+	return `CREATE VIRTUAL TABLE ` + fts + ` USING fts5(` + colList + `, content=` + sqlLiteral(table) + `, content_rowid='id')`, [3]string{
+		`CREATE TRIGGER ` + quotedIdentifier(name+"_ai") + ` AFTER INSERT ON ` + content + ` BEGIN INSERT INTO ` + fts + ` (rowid, ` + colList + `) VALUES (new.id, ` + prefixedList("new.", cols) + `); END`,
+		`CREATE TRIGGER ` + quotedIdentifier(name+"_ad") + ` AFTER DELETE ON ` + content + ` BEGIN INSERT INTO ` + fts + `(` + fts + `, rowid, ` + colList + `) VALUES('delete', old.id, ` + prefixedList("old.", cols) + `); END`,
+		`CREATE TRIGGER ` + quotedIdentifier(name+"_au") + ` AFTER UPDATE ON ` + content + ` BEGIN INSERT INTO ` + fts + `(` + fts + `, rowid, ` + colList + `) VALUES('delete', old.id, ` + prefixedList("old.", cols) + `); INSERT INTO ` + fts + `(rowid, ` + colList + `) VALUES(new.id, ` + prefixedList("new.", cols) + `); END`,
+	}
 }
 
 func prefixedList(prefix string, cols []string) string {

@@ -39,3 +39,18 @@ func IsBusyError(err error) bool {
 	code := sqliteErr.Code() & 0xff
 	return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_LOCKED
 }
+
+// IsInvalidFileError reports SQLite errors caused by the database file's own
+// content (a schema it cannot load, corruption, not a database), as opposed to
+// I/O or resource failures on the server.
+func IsInvalidFileError(err error) bool {
+	var sqliteErr *sqlitedriver.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	switch sqliteErr.Code() & 0xff {
+	case sqlite3.SQLITE_ERROR, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_SCHEMA:
+		return true
+	}
+	return false
+}

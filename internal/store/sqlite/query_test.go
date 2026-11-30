@@ -1,6 +1,11 @@
 package sqlite
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/k2b-dev/rsql/internal/domain"
+)
 
 func TestQueryReadOnlyExecution(t *testing.T) {
 	db, _ := openTestDB(t)
@@ -43,33 +48,6 @@ func TestQueryReadOnlyExecution(t *testing.T) {
 	if _, err := ExecuteReadOnly(db, QueryRequest{SQL: "SELECT 1 -- comment"}); err == nil {
 		t.Fatal("expected comment-based query rejection")
 	}
-
-	if isReadOnlyQuery("") {
-		t.Fatalf("empty query should not be read-only")
-	}
-	if !isReadOnlyQuery("select 1") {
-		t.Fatalf("select query should be read-only")
-	}
-	if isReadOnlyQuery("delete from t") {
-		t.Fatalf("delete query should not be read-only")
-	}
-	if isReadOnlyQuery("select 1;drop table t") {
-		t.Fatalf("multi statement query should not be read-only")
-	}
-	if isReadOnlyQuery("select 1 -- test") {
-		t.Fatalf("comment query should not be read-only")
-	}
-
-	if !referencesInternalObject("select * from _x") {
-		t.Fatalf("expected internal object detection")
-	}
-	if referencesInternalObject("select * from customers") {
-		t.Fatalf("unexpected internal object detection")
-	}
-
-	if normalizeSQL(" \nselect\t1 ") != "SELECT 1" {
-		t.Fatalf("unexpected normalized sql")
-	}
 }
 
 // TestReadOnlyInjectionRegression covers bypass attempts that have been
@@ -84,7 +62,6 @@ func TestReadOnlyInjectionRegression(t *testing.T) {
 		{"semicolon_no_space", "SELECT 1;DROP TABLE users"},
 		{"semicolon_with_space", "SELECT 1 ; DROP TABLE users"},
 		{"semicolon_newline", "SELECT 1\nDROP TABLE users"},
-		{"trailing_semicolon", "SELECT 1;"},
 
 		// Comment-based bypass.
 		{"line_comment_after", "SELECT 1 -- DROP"},
@@ -115,44 +92,74 @@ func TestReadOnlyInjectionRegression(t *testing.T) {
 		{"whitespace", "   \n\t  "},
 	}
 
+	// Each case runs against a real namespace file. The read-only connection
+	// and its authorizer must refuse it and leave the data unchanged.
+	db, _ := openTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE u (id INTEGER); CREATE TABLE users (id INTEGER); INSERT INTO t(v) VALUES ('a')`); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases,
+		struct{ name, sql string }{"cte_insert", "WITH x AS (SELECT 1) INSERT INTO t(v) SELECT 'x' FROM x"},
+		struct{ name, sql string }{"cte_update", "WITH x AS (SELECT 1) UPDATE t SET v = 'x'"},
+		struct{ name, sql string }{"cte_delete", "WITH x AS (SELECT 1) DELETE FROM t"},
+		struct{ name, sql string }{"cte_replace", "WITH x AS (SELECT 1) REPLACE INTO t(id, v) VALUES (1, 'x')"},
+		struct{ name, sql string }{"internal_meta", "SELECT * FROM _meta"},
+		struct{ name, sql string }{"internal_quoted", `SELECT * FROM main."_meta"`},
+		struct{ name, sql string }{"internal_fts", "SELECT * FROM _fts_users"},
+		struct{ name, sql string }{"pragma_function", "SELECT * FROM pragma_table_info('_meta')"},
+		struct{ name, sql string }{"load_extension", "SELECT load_extension('x')"},
+		struct{ name, sql string }{"named_parameter", "SELECT :v"},
+		struct{ name, sql string }{"explain", "EXPLAIN SELECT 1"},
+		struct{ name, sql string }{"values", "VALUES (1)"},
+	)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if isReadOnlyQuery(tc.sql) {
-				t.Fatalf("isReadOnlyQuery accepted forbidden input: %q", tc.sql)
+			_, err := ExecuteReadOnly(db, QueryRequest{SQL: tc.sql})
+			var e *domain.Error
+			if err == nil || errors.As(err, &e) && e.Code != domain.ErrSQLNotReadOnly && e.Code != domain.ErrInvalidRequest {
+				t.Fatalf("read-only route accepted or changed its error: %q: %v", tc.sql, err)
 			}
 		})
 	}
-
-	// Internal-object access is enforced by a separate guard in the read-only
-	// pipeline (`referencesInternalObject`) — verify that contract here.
-	internalCases := []string{
-		"SELECT * FROM _meta",
-		"SELECT * FROM _fts_users",
-		"SELECT _hidden FROM t",
+	var rows int
+	var value string
+	if err := db.QueryRow(`SELECT count(*), min(v) FROM t`).Scan(&rows, &value); err != nil || rows != 1 || value != "a" {
+		t.Fatalf("read-only route changed data: %d %q %v", rows, value, err)
 	}
-	for _, q := range internalCases {
-		t.Run("internal_"+q, func(t *testing.T) {
-			if !referencesInternalObject(q) {
-				t.Fatalf("referencesInternalObject missed: %q", q)
-			}
-		})
+	if TableOrViewExists(db, "x") {
+		t.Fatal("read-only route created a table")
 	}
 }
 
-// TestReadOnlyAcceptsValid documents the queries that must continue to work.
+// TestReadOnlyAcceptsValid documents the queries that must continue to work,
+// including function names and literals that equal SQL keywords.
 func TestReadOnlyAcceptsValid(t *testing.T) {
+	db, _ := openTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, _note TEXT); CREATE TABLE t (v INTEGER); INSERT INTO users(name) VALUES ('Ada')`); err != nil {
+		t.Fatal(err)
+	}
 	cases := []string{
 		"SELECT 1",
 		"select 1",
+		"SELECT 1;",
 		"SELECT id, name FROM users",
 		"WITH x AS (SELECT 1) SELECT * FROM x",
+		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
 		"SELECT COUNT(*) FROM t WHERE v > 10",
+		"SELECT replace(name, 'A', 'E') AS name FROM users",
+		"SELECT 'insert; update; delete' AS text",
+		"SELECT 'a _b' AS text, _note, _rowid_ FROM users",
+		"SELECT name AS \"create\" FROM users",
 	}
 	for _, q := range cases {
 		t.Run(q, func(t *testing.T) {
-			if !isReadOnlyQuery(q) {
-				t.Fatalf("isReadOnlyQuery rejected valid input: %q", q)
+			if _, err := ExecuteReadOnly(db, QueryRequest{SQL: q}); err != nil {
+				t.Fatalf("read-only route rejected valid input: %q: %v", q, err)
 			}
 		})
+	}
+	res, err := ExecuteReadOnly(db, QueryRequest{SQL: "SELECT replace(name, 'A', 'E') AS name FROM users"})
+	if err != nil || res.(map[string]any)["data"].([]map[string]any)[0]["name"] != "Eda" {
+		t.Fatalf("replace(): %v %v", res, err)
 	}
 }

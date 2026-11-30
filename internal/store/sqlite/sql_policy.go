@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -12,14 +13,18 @@ import (
 )
 
 type sqlPolicy struct {
-	control, checking, dml, insert, schema, denied, internalWrite, readOnly bool
+	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
 	// dirty records that an authorized statement may have left state on the
 	// connection (row IDs, change counts, rebuilt indexes); the pool retires it.
-	dirty      bool
-	changes    map[string]bool
-	existing   map[string]bool
-	managed    map[string]bool
-	managedSQL map[string]string
+	dirty bool
+	// importing validates an uploaded file: every table compiles, and rsql's
+	// FTS indexes (checked by text first) may write and read their tables.
+	importing   bool
+	importedFTS map[string]bool
+	changes     map[string]bool
+	existing    map[string]bool
+	managed     map[string]bool
+	managedSQL  map[string]string
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
@@ -43,7 +48,7 @@ json_remove json_replace json_set json_type json_valid jsonb jsonb_array
 jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
 jsonb_patch jsonb_remove jsonb_replace jsonb_set -> ->>
 sqlite_rename_column sqlite_rename_table sqlite_rename_test sqlite_drop_column
-sqlite_rename_quotefix`) {
+sqlite_rename_quotefix match bm25 highlight snippet`) {
 		m[name] = true
 	}
 	return m
@@ -67,6 +72,10 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	if p.internalWrite && a == "_schema_log" && action == driver.AuthInsert {
 		return driver.AuthorizerOK
 	}
+	if p.importing && (source != "" && action == driver.AuthInsert && ftsIndexTrigger(source, a) ||
+		source == "" && action == driver.AuthRead && p.importedFTS[ftsShadowOwner(a)]) {
+		return driver.AuthorizerOK
+	}
 	allow := false
 	if p.readOnly && action != driver.AuthSelect && action != driver.AuthRecursive && action != driver.AuthRead && action != driver.AuthFunction && action != driver.AuthPragma {
 		return p.deny()
@@ -76,7 +85,9 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	if p.schema && db == "temp" && a == "sqlite_temp_master" && (action == driver.AuthRead || action == driver.AuthUpdate) {
 		return driver.AuthorizerOK
 	}
-	if db != "" && db != "main" {
+	// SQLITE_ALTER_TABLE carries the database in a; for DROP COLUMN SQLite puts
+	// the column name in the database slot, so that action checks a instead.
+	if db != "" && db != "main" && action != driver.AuthAlterTable {
 		return p.deny()
 	}
 	switch action {
@@ -87,7 +98,10 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthFunction:
 		allow = sqlFunctions[strings.ToLower(b)]
 	case driver.AuthRead:
-		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema)
+		// ALTER TABLE ADD COLUMN verifies existing rows of STRICT, CHECK, NOT NULL
+		// and generated-column tables with a nested quick_check of that table.
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema) ||
+			(a == "pragma_quick_check" && p.alter)
 	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
 		// SQLite itself writes its schema catalog for DDL. Defensive mode prevents
 		// explicit catalog mutation, and writable_schema cannot be enabled.
@@ -113,9 +127,23 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 		if allow {
 			p.recordSchema(b)
 		}
+	case driver.AuthCreateTrigger, driver.AuthDropTrigger:
+		// a is the trigger, b its table. SQLite compiles a body under this same
+		// policy; validateSQLSchema compiles every body before commit.
+		allow = sqlObject(a) && sqlObject(b) && !p.managed[strings.ToLower(b)]
+		if allow {
+			p.recordSchema(b)
+		}
+	case driver.AuthCreateVTable, driver.AuthDropVTable:
+		// Only FTS5; validateSQLSchema checks its content table option.
+		allow = sqlObject(a) && strings.EqualFold(b, "fts5") && !p.managed[strings.ToLower(a)]
+		if allow {
+			p.recordSchema(a)
+		}
 	case driver.AuthAlterTable:
 		allow = a == "main" && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		if allow {
+			p.alter = true
 			p.recordSchema(b)
 		}
 	case driver.AuthReindex:
@@ -126,9 +154,16 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 			allow = sqlObject(b)
 		case "page_count", "page_size", "freelist_count":
 			allow = b == ""
+		case "quick_check":
+			allow = p.alter && sqlObject(b) && !p.managed[strings.ToLower(b)]
+		case "data_version":
+			// FTS5 reads it to notice changes from other connections.
+			allow = b == ""
+		case "table_list":
+			allow = p.checking
 		}
 		// Attach/detach (including VACUUM INTO), transaction control, TEMP objects,
-		// triggers, virtual tables, ANALYZE and every unknown operation fail closed.
+		// other virtual-table modules, ANALYZE and every unknown operation fail closed.
 	}
 	if !allow {
 		return p.deny()
@@ -142,6 +177,60 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	}
 	return driver.AuthorizerOK
 }
+
+// authorizeStoredBody guards pooled namespace connections. rsql's own
+// statements run unchanged; SQL compiled from a stored trigger or view body
+// (source names it) gets the bound-SQL rules on every connection, so a body
+// that reached the file without that policy cannot touch internal objects.
+// rsql's FTS index triggers (<index>_ai, _ad, _au) may write their index.
+func authorizeStoredBody(action driver.AuthorizerActionCode, a, b, db, source string) driver.AuthorizerReturnCode {
+	if source == "" {
+		return driver.AuthorizerOK
+	}
+	if db != "" && db != "main" {
+		return driver.AuthorizerDeny
+	}
+	allow := false
+	switch action {
+	case driver.AuthSelect, driver.AuthRecursive:
+		allow = true
+	case driver.AuthFunction:
+		allow = sqlFunctions[strings.ToLower(b)]
+	case driver.AuthRead:
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema"
+	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
+		allow = sqlObject(a) || action == driver.AuthInsert && ftsIndexTrigger(source, a)
+	}
+	if !allow {
+		return driver.AuthorizerDeny
+	}
+	return driver.AuthorizerOK
+}
+
+func ftsIndexTrigger(trigger, index string) bool {
+	if internalTables[index] {
+		return false
+	}
+	for _, suffix := range []string{"_ai", "_ad", "_au"} {
+		if trigger == index+suffix {
+			return true
+		}
+	}
+	return false
+}
+
+// ftsShadowOwner returns the FTS5 table that owns a shadow table name.
+func ftsShadowOwner(name string) string {
+	for _, suffix := range []string{"_data", "_idx", "_content", "_docsize", "_config"} {
+		if owner, ok := strings.CutSuffix(name, suffix); ok {
+			return owner
+		}
+	}
+	return ""
+}
+
+// internalTables are rsql's own tables; nothing but rsql writes them.
+var internalTables = map[string]bool{"_meta": true, "_schema_log": true}
 
 func (p *sqlPolicy) deny() driver.AuthorizerReturnCode { p.denied = true; return driver.AuthorizerDeny }
 func (p *sqlPolicy) recordSchema(table string) {
@@ -226,11 +315,18 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
 func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error {
 	p.checking = true
 	defer func() { p.checking = false }()
+	// PRAGMA table_list identifies virtual and shadow tables however their
+	// definition text is written.
+	kinds, err := tableKinds(ctx, conn)
+	if err != nil {
+		return p.sqlError(err)
+	}
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
 	}
 	var tables, views []string
+	var triggers [][2]string
 	seen := make(map[string]bool)
 	for rows.Next() {
 		var typ, name, owner, definition string
@@ -243,6 +339,9 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if (managed && definition != original) || (!managed && p.managed[strings.ToLower(owner)]) {
 			rows.Close()
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot change structured schema definitions")
+		}
+		if typ == "trigger" && !managed {
+			triggers = append(triggers, [2]string{name, owner})
 		}
 		if typ != "table" && typ != "view" {
 			continue
@@ -264,6 +363,12 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if !p.existing[name] {
 			p.changes[name] = true
 		}
+		if typ == "table" && kinds[name] == "virtual" {
+			if err := validateFTS5Definition(definition); err != nil {
+				rows.Close()
+				return err
+			}
+		}
 		if typ == "view" {
 			views = append(views, name)
 		} else {
@@ -276,6 +381,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// FTS5 tables and their shadow tables are written only by FTS5 itself.
 	for name := range p.managedSQL {
 		if !seen[strings.ToLower(name)] {
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot remove structured schema objects")
@@ -299,10 +405,27 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return err
 		}
 	}
+	// INSTEAD OF triggers would compile only for writes to their view.
+	for _, trigger := range triggers {
+		for _, view := range views {
+			if strings.EqualFold(trigger[1], view) {
+				return domain.NewError(domain.ErrSQLForbidden, 400, "triggers on views are not supported")
+			}
+		}
+	}
 	for _, table := range tables {
 		name := quotedIdentifier(table)
-		if !p.managed[strings.ToLower(table)] {
-			for _, q := range []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name} {
+		if kinds[table] == "virtual" || kinds[table] == "shadow" {
+			continue
+		}
+		if !p.managed[strings.ToLower(table)] || p.importing {
+			// Compiling each write compiles its triggers; SET of every stored
+			// column also compiles UPDATE OF triggers.
+			set, err := assignEveryColumn(ctx, conn, name)
+			if err != nil {
+				return p.sqlError(err)
+			}
+			for _, q := range []string{"EXPLAIN INSERT INTO " + name + " DEFAULT VALUES", "EXPLAIN DELETE FROM " + name, "EXPLAIN UPDATE " + name + " SET " + set} {
 				if err := prepare(q); err != nil {
 					return err
 				}
@@ -333,4 +456,134 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		}
 	}
 	return nil
+}
+
+// assignEveryColumn returns "a"="a",... for every column an UPDATE may set;
+// generated columns are excluded (table_xinfo hidden 2 and 3).
+func assignEveryColumn(ctx context.Context, conn *sql.Conn, quotedTable string) (string, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA table_xinfo("+quotedTable+")")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var set []string
+	for rows.Next() {
+		var cid, notNull, pk, hidden int
+		var column string
+		var typ, dflt any
+		if err := rows.Scan(&cid, &column, &typ, &notNull, &dflt, &pk, &hidden); err != nil {
+			return "", err
+		}
+		if hidden == 0 {
+			set = append(set, quotedIdentifier(column)+"="+quotedIdentifier(column))
+		}
+	}
+	return strings.Join(set, ","), rows.Err()
+}
+
+// tableKinds maps main-schema names to PRAGMA table_list types (table, view,
+// virtual, shadow).
+func tableKinds(ctx context.Context, conn *sql.Conn) (map[string]string, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA main.table_list")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	kinds := make(map[string]string)
+	for rows.Next() {
+		var schema, name, kind string
+		var columns, withoutRowid, strict int
+		if err := rows.Scan(&schema, &name, &kind, &columns, &withoutRowid, &strict); err != nil {
+			return nil, err
+		}
+		kinds[name] = kind
+	}
+	return kinds, rows.Err()
+}
+
+var (
+	fts5Definition = regexp.MustCompile("(?is)^CREATE\\s+VIRTUAL\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:main\\s*\\.\\s*)?(?:\\w+|\"\\w+\"|`\\w+`|\\[\\w+\\])\\s+USING\\s+fts5\\s*\\((.*)\\)$")
+)
+
+// validateFTS5Definition accepts FTS5 tables whose external content, if any,
+// is an application table. FTS5 reads that table on later queries without
+// the authorizer's statement context, so it is checked once here.
+func validateFTS5Definition(definition string) error {
+	// One statement only: the definition may be executed again (import
+	// rebuild), and the driver runs every statement of a string.
+	if err := frameSQLStatement(definition); err != nil {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "an FTS5 definition must be one statement")
+	}
+	m := fts5Definition.FindStringSubmatch(strings.TrimSpace(definition))
+	if m == nil {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "only FTS5 virtual tables are supported")
+	}
+	// FTS5 accepts any prefix of an option name ("c" means content), and
+	// comments would hide text from this check; neither is accepted.
+	if strings.Contains(m[1], "--") || strings.Contains(m[1], "/*") {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 definitions cannot contain comments")
+	}
+	for _, arg := range splitFTS5Args(m[1]) {
+		key, value, ok := strings.Cut(arg, "=")
+		if !ok {
+			continue // a column
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !fts5Options[key] {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 option names must be written in full")
+		}
+		if key != "content" {
+			continue
+		}
+		if table := dequoteFTS5(strings.TrimSpace(value)); table != "" && !sqlObject(table) {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 content must be an application table")
+		}
+	}
+	return nil
+}
+
+var fts5Options = map[string]bool{
+	"prefix": true, "tokenize": true, "content": true, "content_rowid": true,
+	"contentless_delete": true, "contentless_unindexed": true, "columnsize": true,
+	"detail": true, "tokendata": true, "locale": true,
+}
+
+// splitFTS5Args splits on commas outside FTS5's quote forms.
+func splitFTS5Args(s string) []string {
+	var args []string
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '[':
+			quote = ']'
+		case c == ',':
+			args = append(args, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(args, s[start:])
+}
+
+func dequoteFTS5(v string) string {
+	if len(v) >= 2 {
+		switch q := v[0]; q {
+		case '\'', '"', '`':
+			if v[len(v)-1] == q {
+				return strings.ReplaceAll(v[1:len(v)-1], string([]byte{q, q}), string(q))
+			}
+		case '[':
+			if v[len(v)-1] == ']' {
+				return v[1 : len(v)-1]
+			}
+		}
+	}
+	return v
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -141,7 +142,7 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 	}
 	for i, st := range req.Statements {
 		statementCtx, cancel := context.WithTimeout(ctx, statementTimeout)
-		policy.dml, policy.insert, policy.schema, policy.denied = false, false, false, false
+		policy.dml, policy.insert, policy.schema, policy.alter, policy.denied = false, false, false, false, false
 		result, e := executeSQLStatement(statementCtx, conn, policy, st, &budget)
 		if e == nil && policy.schema {
 			e = validateSQLSchema(statementCtx, conn, policy)
@@ -258,12 +259,23 @@ func validateSQLStatement(st TransactionStatement) error {
 			return domain.NewError(domain.ErrInvalidRequest, 400, "SQL parameters must be scalar values")
 		}
 	}
-	// This is only statement framing. Authorization is SQLite's responsibility.
-	// Quoted semicolons are values, while comments and multiple statements are rejected.
-	q := strings.TrimSpace(st.SQL)
+	return frameSQLStatement(st.SQL)
+}
+
+// frameSQLStatement checks that q is exactly one statement. This is only
+// statement framing; authorization is SQLite's responsibility. Quoted
+// semicolons are values, while comments and multiple statements are rejected.
+func frameSQLStatement(sql string) error {
+	q := strings.TrimSpace(sql)
 	if q == "" || strings.ContainsRune(q, 0) {
 		return domain.NewError(domain.ErrInvalidRequest, 400, "SQL statement is empty or contains NUL")
 	}
+	// CREATE TRIGGER is one statement whose BEGIN...END body ends each command
+	// with ';'. Only the body's closing END can directly follow a ';' (CASE ...
+	// END cannot start a command), so that END ends the statement; only one ';'
+	// may follow it.
+	trigger := triggerHead.MatchString(q)
+	afterSemicolon, closed := false, false
 	var quote byte
 	for i := 0; i < len(q); i++ {
 		c := q[i]
@@ -277,6 +289,25 @@ func validateSQLStatement(st TransactionStatement) error {
 			}
 			continue
 		}
+		if closed {
+			if c == ';' && i == len(q)-1 || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
+		}
+		if trigger && wordStart(c) && (i == 0 || !wordByte(q[i-1])) {
+			j := i
+			for j < len(q) && wordByte(q[j]) {
+				j++
+			}
+			closed = afterSemicolon && strings.EqualFold(q[i:j], "END")
+			afterSemicolon = false
+			i = j - 1
+			continue
+		}
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';' {
+			afterSemicolon = false
+		}
 		switch c {
 		case '\'', '"', '`':
 			quote = c
@@ -285,6 +316,10 @@ func validateSQLStatement(st TransactionStatement) error {
 		case '$', '@', ':', '#':
 			return domain.NewError(domain.ErrSQLForbidden, 400, "only positional SQL parameters are accepted")
 		case ';':
+			if trigger {
+				afterSemicolon = true
+				continue
+			}
 			if i != len(q)-1 {
 				return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
 			}
@@ -298,8 +333,17 @@ func validateSQLStatement(st TransactionStatement) error {
 			}
 		}
 	}
+	if trigger && !closed && strings.ContainsRune(q, ';') {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
+	}
 	return nil
 }
+
+var triggerHead = regexp.MustCompile(`(?i)^CREATE\s+TRIGGER\s`)
+
+// SQLite treats bytes from 0x80 as identifier characters.
+func wordStart(c byte) bool { return c == '_' || c|0x20 >= 'a' && c|0x20 <= 'z' || c >= 0x80 }
+func wordByte(c byte) bool  { return wordStart(c) || c >= '0' && c <= '9' }
 
 type resultBudget struct{ bytes, rows int }
 

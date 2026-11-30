@@ -94,7 +94,12 @@ Database and CSV imports remain administrative operations.
   `query.batch`, which remains a sequential read-only API.
 - See `references/sql-transactions.md` before raw SQL writes: authorizer rules,
   quotas, server budgets, indexed errors, and commit-only invalidation events.
-- Create FTS indexes for large user-facing search workloads.
+- Use triggers on application-owned tables for rules that must hold on every
+  write path. A trigger is one entry with its `BEGIN … END` body; its body is
+  authorized like bound SQL on every connection.
+- Create FTS indexes for large user-facing search workloads. An application
+  that owns its SQL schema can create its own `fts5` tables through bound SQL
+  and search them with `MATCH`, `bm25`, `highlight`, and `snippet`.
 - Treat SSE as live notification delivery, not a durable queue.
 
 ## Response guidance

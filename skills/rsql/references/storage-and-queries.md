@@ -68,8 +68,10 @@ strict validation; user values must remain bound parameters.
 
 ## Read-only SQL
 
-`internal/store/sqlite.ExecuteReadOnly` accepts a single query or a batch. It
-rejects non-read-only statements and access to internal objects. This is
+`internal/store/sqlite.ExecuteReadOnly` accepts a single query or a batch of
+`SELECT`/`WITH` statements. A read-only connection and the SQL authorizer
+reject writes and access to internal objects; functions such as `replace()`
+work. This is
 defense in depth for a trusted backend caller, not a sandbox for hostile SQL.
 
 ## Storage quotas
@@ -86,8 +88,10 @@ WAL and SHM bytes are reported but are not included in the hard page quota.
 ## Export and import
 
 - Namespace export uses a consistent temporary SQLite snapshot.
-- Namespace DB import validates SQLite integrity and storage before replacing
-  the active file.
+- Namespace DB import validates SQLite integrity, storage, and schema before
+  replacing the active file. The file may contain only objects that rsql or
+  bound SQL could have created; anything else fails with `400`. Namespace
+  configuration (quota, `read_only`) always comes from rsql, not the file.
 - CSV import maps header fields to row payloads and uses normal row insertion.
 - Table CSV export streams RFC 4180 output and shares row filters.
 

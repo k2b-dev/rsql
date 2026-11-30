@@ -750,6 +750,9 @@ func InsertRowsWithOptions(db *sql.DB, table string, rowsIn []map[string]any, op
 	if err := validateIdentifier(table); err != nil {
 		return InsertResult{}, err
 	}
+	if err := rejectVirtualTarget(db, table); err != nil {
+		return InsertResult{}, err
+	}
 	if len(rowsIn) == 0 {
 		return InsertResult{}, fmt.Errorf("no rows to insert")
 	}
@@ -1267,6 +1270,9 @@ func UpdateRowsWithOptions(
 	if err := validateIdentifier(table); err != nil {
 		return MutationResult{}, err
 	}
+	if err := rejectVirtualTarget(db, table); err != nil {
+		return MutationResult{}, err
+	}
 	schema, err := TableSchemaForValidation(db, table)
 	if err != nil {
 		return MutationResult{}, err
@@ -1438,6 +1444,9 @@ func DeleteRowsWithOptions(
 	if err := validateIdentifier(table); err != nil {
 		return MutationResult{}, err
 	}
+	if err := rejectVirtualTarget(db, table); err != nil {
+		return MutationResult{}, err
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return MutationResult{}, err
@@ -1554,4 +1563,21 @@ func selectRowsByIDsTx(tx *sql.Tx, table string, ids []any) ([]map[string]any, e
 		ordered = decodeRowsWithSchema(ordered, schema)
 	}
 	return ordered, nil
+}
+
+// rejectVirtualTarget refuses Row API writes to virtual tables such as FTS5
+// and to their shadow tables: the module owns those rows.
+func rejectVirtualTarget(db *sql.DB, table string) error {
+	var kind string
+	err := db.QueryRow(`SELECT type FROM pragma_table_list WHERE schema = 'main' AND name = ?`, table).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // a missing table fails later with the usual error
+	}
+	if err != nil {
+		return err
+	}
+	if kind == "virtual" || kind == "shadow" {
+		return domain.NewError(domain.ErrInvalidRequest, 400, "virtual tables and their shadow tables cannot be written through the row API")
+	}
+	return nil
 }
