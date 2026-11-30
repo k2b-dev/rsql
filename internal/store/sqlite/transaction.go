@@ -119,7 +119,7 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	}
 	for i, st := range req.Statements {
 		statementCtx, cancel := context.WithTimeout(ctx, statementTimeout)
-		policy.dml, policy.insert, policy.schema, policy.denied = false, false, false, false
+		policy.dml, policy.insert, policy.schema, policy.alter, policy.denied = false, false, false, false, false
 		result, e := executeSQLStatement(statementCtx, conn, policy, st, &budget)
 		if e == nil && policy.schema {
 			e = validateSQLSchema(statementCtx, conn, policy)
