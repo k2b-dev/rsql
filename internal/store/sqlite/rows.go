@@ -889,7 +889,8 @@ func sanitizeAndValidateRow(row map[string]any, columns map[string]domain.Column
 		if err != nil {
 			return nil, err
 		}
-		clean[key] = converted
+		// SQL identifiers come from the table schema, never from request keys.
+		clean[col.Name] = converted
 	}
 
 	if forInsert {

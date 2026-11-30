@@ -406,8 +406,18 @@ func (s *Service) ExportNamespace(name string) (string, error) {
 	if err := os.MkdirAll(exportDir, 0o755); err != nil {
 		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export directory", err)
 	}
-	exportPath := filepath.Join(exportDir, fmt.Sprintf("%s-%d.db", name, time.Now().UTC().UnixNano()))
-	_ = os.Remove(exportPath)
+	// The snapshot name is random: no request value reaches the file system
+	// path, and concurrent exports never share a file. VACUUM INTO accepts
+	// the empty file CreateTemp leaves.
+	f, err := os.CreateTemp(exportDir, "export-*.db")
+	if err != nil {
+		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export file", err)
+	}
+	exportPath := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(exportPath)
+		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export file", err)
+	}
 
 	err = s.ns.WithWrite(name, rec.DBPath, func(db *sql.DB) error {
 		_, err := db.Exec(`VACUUM INTO ?`, exportPath)

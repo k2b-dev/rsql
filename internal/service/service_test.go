@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -630,3 +631,34 @@ func TestExportTableCSV(t *testing.T) {
 }
 
 func floatPtr(v float64) *float64 { return &v }
+
+// Export snapshots get random names: the namespace name never becomes part of
+// a file system path, and concurrent exports never share a file.
+func TestExportSnapshotNamesAreRandom(t *testing.T) {
+	svc := newTestService(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "snapshots"}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.ExportNamespace("snapshots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(first)
+	second, err := svc.ExportNamespace("snapshots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(second)
+	for _, path := range []string{first, second} {
+		base := filepath.Base(path)
+		if strings.Contains(base, "snapshots") || !strings.HasPrefix(base, "export-") {
+			t.Fatalf("export name: %s", base)
+		}
+		if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+			t.Fatalf("export snapshot %s: %v", base, err)
+		}
+	}
+	if first == second {
+		t.Fatal("two exports share a file")
+	}
+}
