@@ -13,10 +13,10 @@ import (
 
 type sqlPolicy struct {
 	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
-	changes                                                                 map[string]bool
-	existing                                                                map[string]bool
-	managed                                                                 map[string]bool
-	managedSQL                                                              map[string]string
+	changes                                                                        map[string]bool
+	existing                                                                       map[string]bool
+	managed                                                                        map[string]bool
+	managedSQL                                                                     map[string]string
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
