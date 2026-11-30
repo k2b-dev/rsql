@@ -150,10 +150,11 @@ func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	// Read 512 KiB, then pause: about 2 s in total, while no single server
-	// write waits longer than one pause.
-	buf := make([]byte, 512<<10)
+	// Read 256 KiB, then pause briefly: the transfer outlasts the timeout
+	// several times while no single server write waits close to it.
+	buf := make([]byte, 256<<10)
 	var n int
+	start := time.Now()
 	for {
 		read, err := io.ReadFull(resp.Body, buf)
 		n += read
@@ -163,10 +164,13 @@ func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("slow export after %d bytes: %v", n, err)
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
 	}
 	if resp.StatusCode != http.StatusOK || int64(n) != resp.ContentLength || n < 8<<20 {
 		t.Fatalf("slow export: status %d, %d of %d bytes", resp.StatusCode, n, resp.ContentLength)
+	}
+	if elapsed := time.Since(start); elapsed < 3*transferTimeout {
+		t.Fatalf("export finished in %v; the test must outlast the timeout", elapsed)
 	}
 }
 
