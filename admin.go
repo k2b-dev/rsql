@@ -117,6 +117,7 @@ func (n NamespaceAdmin) Delete(ctx context.Context, namespace string) error {
 }
 
 // Duplicate copies a namespace into target.
+// Requests addressing the target while it is being copied return 409 conflict.
 func (n NamespaceAdmin) Duplicate(ctx context.Context, source, target string) error {
 	if err := validateNamespace(source); err != nil {
 		return err

@@ -87,6 +87,12 @@ split with `Admin()` and `Database(namespace)`.
 - Startup does not enumerate namespace registry rows or tenant files.
 - Data-plane requests derive the path without querying `control.db`; lifecycle
   operations continue to use registry metadata.
+- Duplicate reserves the target in the namespace manager, rejects concurrent
+  requests with `409 conflict`, and copies to a private file before atomically
+  publishing it. Failed copies remove their temporary output and registry entry.
+- Delete keeps the name reserved while draining the handle and removing the
+  file and registry entry. Its drain uses the 10-second default query timeout,
+  so a stale lazy-open handle cannot survive into a replacement copy.
 
 ## Shutdown
 

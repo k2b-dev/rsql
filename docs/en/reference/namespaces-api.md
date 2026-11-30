@@ -106,7 +106,21 @@ Content-Type: application/json
 {"name":"tenant_01_copy"}
 ```
 
-Duplicate returns `201`. Delete returns `204`:
+Duplicate returns `201` after the complete copy is available. The target name
+is reserved while the copy runs. Concurrent requests addressing that name
+return `409` (`conflict`) immediately; requests before the reservation may
+return `404` (`namespace_not_found`). Retry after the duplicate finishes.
+An existing target also returns `409` and is preserved.
+
+A failed copy removes its reservation and temporary output, so the target can
+be retried. Requests for other namespaces continue normally.
+
+Delete returns `204`. It also reserves the name until removal finishes, so
+concurrent requests cannot reopen the database being removed. New requests
+return `409` during deletion and `404` after it completes. Active database
+operations have up to 10 seconds (the default namespace query timeout) to
+finish; otherwise deletion returns `408` (`sql_timeout`) and preserves the
+namespace for a retry.
 
 ```http
 DELETE /v1/namespaces/tenant_01_copy

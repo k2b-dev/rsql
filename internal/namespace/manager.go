@@ -31,9 +31,13 @@ type Config struct {
 }
 
 type openCall struct {
-	done chan struct{}
-	err  error
+	done        chan struct{}
+	err         error
+	invalidated bool
 }
+
+// ErrReserved means a namespace name is in use or held for a lifecycle operation.
+var ErrReserved = errors.New("namespace name is reserved")
 
 type handle struct {
 	name       string
@@ -45,6 +49,7 @@ type handle struct {
 	lifecycle  sync.RWMutex
 	writeSlot  chan struct{}
 	readSlots  chan struct{}
+	released   chan struct{}
 	lastUsed   int64
 	referenced atomic.Bool
 	element    *list.Element
@@ -55,6 +60,7 @@ type Manager struct {
 	mu        sync.RWMutex
 	handles   map[string]*handle
 	opening   map[string]*openCall
+	reserved  map[string]bool
 	order     *list.List
 	cfg       Config
 	closed    chan struct{}
@@ -72,11 +78,12 @@ func NewManager(cfg Config) *Manager {
 		cfg.ReadConns = 1
 	}
 	m := &Manager{
-		handles: make(map[string]*handle),
-		opening: make(map[string]*openCall),
-		order:   list.New(),
-		cfg:     cfg,
-		closed:  make(chan struct{}),
+		handles:  make(map[string]*handle),
+		opening:  make(map[string]*openCall),
+		reserved: make(map[string]bool),
+		order:    list.New(),
+		cfg:      cfg,
+		closed:   make(chan struct{}),
 	}
 	go m.reaper()
 	return m
@@ -131,6 +138,10 @@ func (m *Manager) collectIdle() {
 			break
 		}
 		h := element.Value.(*handle)
+		if m.reserved[h.name] {
+			m.order.MoveToBack(element)
+			continue
+		}
 		if !h.lastUsedAt().Before(cutoff) {
 			m.order.MoveToBack(element)
 			continue
@@ -206,6 +217,10 @@ func (m *Manager) getOrOpenPinned(name, path string) (*handle, error) {
 			return nil, fmt.Errorf("namespace manager is shut down")
 		}
 		m.mu.RLock()
+		if m.reserved[name] {
+			m.mu.RUnlock()
+			return nil, ErrReserved
+		}
 		if h, ok := m.handles[name]; ok {
 			h.lifecycle.RLock()
 			h.touch()
@@ -219,6 +234,10 @@ func (m *Manager) getOrOpenPinned(name, path string) (*handle, error) {
 			m.mu.Unlock()
 			return nil, fmt.Errorf("namespace manager is shut down")
 		}
+		if m.reserved[name] {
+			m.mu.Unlock()
+			return nil, ErrReserved
+		}
 		if h, ok := m.handles[name]; ok {
 			h.lifecycle.RLock()
 			h.touch()
@@ -229,6 +248,11 @@ func (m *Manager) getOrOpenPinned(name, path string) (*handle, error) {
 			m.mu.Unlock()
 			<-call.done
 			if call.err != nil {
+				if errors.Is(call.err, ErrReserved) {
+					// A creation invalidated the old preflight. Recheck the
+					// reservation and file instead of reusing its result.
+					continue
+				}
 				return nil, call.err
 			}
 			continue
@@ -240,6 +264,9 @@ func (m *Manager) getOrOpenPinned(name, path string) (*handle, error) {
 		h, err := m.openHandle(name, path)
 
 		m.mu.Lock()
+		if call.invalidated {
+			err = ErrReserved
+		}
 		if err == nil && m.shutdown.Load() {
 			err = fmt.Errorf("namespace manager is shut down")
 		}
@@ -265,6 +292,92 @@ func (m *Manager) getOrOpenPinned(name, path string) (*handle, error) {
 	}
 }
 
+// Reserve claims an unused name without waiting. Requests and CloseHandle
+// reject that name until release. An open already checking the file is
+// invalidated so it cannot publish a stale handle after a failed creation.
+// Existing handles belong to active namespaces and cannot be reserved.
+func (m *Manager) Reserve(name string) (release func(), err error) {
+	release, _, err = m.reserve(name, false)
+	return release, err
+}
+
+func (m *Manager) reserve(name string, allowHandle bool) (release func(), h *handle, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.shutdown.Load() {
+		return nil, nil, fmt.Errorf("namespace manager is shut down")
+	}
+	h = m.handles[name]
+	if m.reserved[name] || (h != nil && !allowHandle) {
+		return nil, nil, ErrReserved
+	}
+	m.reserved[name] = true
+	if call := m.opening[name]; call != nil {
+		call.invalidated = true
+	}
+	return sync.OnceFunc(func() {
+		m.mu.Lock()
+		delete(m.reserved, name)
+		m.mu.Unlock()
+	}), h, nil
+}
+
+// CloseAndReserve drains and closes a handle while keeping its name reserved
+// until release. Unlike CloseHandle, it prevents reopening between the close
+// and a subsequent file removal. The wait for active requests is bounded by ctx.
+func (m *Manager) CloseAndReserve(ctx context.Context, name string) (release func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	release, h, err := m.reserve(name, true)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		return release, nil
+	}
+	for !h.lifecycle.TryLock() {
+		select {
+		case <-h.released:
+		case <-ctx.Done():
+			release()
+			return nil, ctx.Err()
+		}
+	}
+	defer h.lifecycle.Unlock()
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.handles[name] != h {
+		m.mu.Unlock()
+		release()
+		return nil, fmt.Errorf("namespace manager is shut down")
+	}
+	delete(m.handles, name)
+	m.retained.Add(-1)
+	m.order.Remove(h.element)
+	h.element = nil
+	m.mu.Unlock()
+	if err := m.closeHandle(name, h); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// CheckAvailable rejects a reserved name without opening a database pool.
+// SSE admission uses this because subscriptions do not access the database.
+func (m *Manager) CheckAvailable(name string) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.reserved[name] {
+		return ErrReserved
+	}
+	return nil
+}
+
 func (m *Manager) openHandle(name, path string) (*handle, error) {
 	if m.cfg.BeforeOpen != nil {
 		if err := m.cfg.BeforeOpen(name, path); err != nil {
@@ -272,7 +385,7 @@ func (m *Manager) openHandle(name, path string) (*handle, error) {
 		}
 	}
 
-	h := &handle{name: name, path: path, writeSlot: make(chan struct{}, 1), readSlots: make(chan struct{}, m.cfg.ReadConns)}
+	h := &handle{name: name, path: path, writeSlot: make(chan struct{}, 1), readSlots: make(chan struct{}, m.cfg.ReadConns), released: make(chan struct{}, 1)}
 	h.touch()
 	return h, nil
 }
@@ -394,7 +507,7 @@ func (m *Manager) withRead(ctx context.Context, name, path string, fn func(*hand
 		return err
 	}
 	defer func() {
-		h.lifecycle.RUnlock()
+		h.unpin()
 		m.trimExcess()
 	}()
 	select {
@@ -429,7 +542,7 @@ func (m *Manager) withWrite(ctx context.Context, name, path string, fn func(*han
 		return err
 	}
 	defer func() {
-		h.lifecycle.RUnlock()
+		h.unpin()
 		m.trimExcess()
 	}()
 
@@ -457,6 +570,10 @@ func (m *Manager) withWrite(ctx context.Context, name, path string, fn func(*han
 // CloseHandle closes and removes a namespace handle from the manager.
 func (m *Manager) CloseHandle(name string) error {
 	m.mu.Lock()
+	if m.reserved[name] {
+		m.mu.Unlock()
+		return ErrReserved
+	}
 	h, ok := m.handles[name]
 	if ok {
 		delete(m.handles, name)
@@ -478,6 +595,14 @@ func (m *Manager) CloseHandle(name string) error {
 func (h *handle) touch() {
 	atomic.StoreInt64(&h.lastUsed, time.Now().UnixNano())
 	h.referenced.Store(true)
+}
+
+func (h *handle) unpin() {
+	h.lifecycle.RUnlock()
+	select {
+	case h.released <- struct{}{}:
+	default:
+	}
 }
 
 func (h *handle) lastUsedAt() time.Time {
@@ -534,7 +659,7 @@ func (m *Manager) collectExcess(exclude string) {
 				}
 				h := element.Value.(*handle)
 				m.order.MoveToBack(element)
-				if h.name == exclude {
+				if h.name == exclude || m.reserved[h.name] {
 					continue
 				}
 				referenced := h.referenced.Swap(false)

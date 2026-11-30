@@ -55,6 +55,18 @@ Create body:
 DB and CSV imports use multipart field `file`. CSV import also requires
 `?table=<table>`.
 
+Duplicate reserves the target name until the complete copy is available.
+Requests addressing that name during the copy return `409` (`conflict`)
+without waiting; before the reservation they may return `404`
+(`namespace_not_found`). Retry after the duplicate finishes. An existing target
+is preserved and returns `409`. A failed copy releases the name and removes
+its temporary output. Other namespaces remain available.
+
+Delete also reserves the name until removal finishes. New requests return
+`409` while deletion runs and `404` afterward. If active operations do not
+finish within 10 seconds (the default namespace query timeout), deletion
+returns `408` (`sql_timeout`) and preserves the namespace for a retry.
+
 ## Schema and indexes
 
 | Method | Path | Success |

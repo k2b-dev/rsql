@@ -277,6 +277,7 @@ export interface NamespacesModule {
   get(name: string): Promise<RsqlResult<NamespaceRecord>>;
   update(name: string, config: NamespaceConfig): Promise<RsqlResult<NamespaceRecord>>;
   delete(name: string): Promise<RsqlResult<void>>;
+  /** Requests addressing the target during the copy return 409 (conflict). */
   duplicate(source: string, target: string): Promise<RsqlResult<{ source: string; target: string }>>;
   /** Stream a consistent SQLite snapshot. The caller consumes response.body. */
   exportDb(name: string): Promise<RsqlResult<Response>>;
