@@ -75,3 +75,16 @@ func (m *maxBytesReader) Read(b []byte) (int, error) {
 	m.limit -= int64(n)
 	return n, err
 }
+
+// rejectRequestBody refuses a body on export and event-stream requests before
+// they lift the read deadline: the server would otherwise wait without a bound
+// for a body the client withholds. The connection closes after the reply, and
+// the server's read deadline still bounds anything it reads meanwhile.
+func rejectRequestBody(w http.ResponseWriter, r *http.Request) bool {
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return false
+	}
+	w.Header().Set("Connection", "close")
+	writeError(w, http.StatusBadRequest, "invalid_request", "this request does not accept a body")
+	return true
+}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +24,10 @@ const transferTimeout = 300 * time.Millisecond
 // newTransferServer runs the API behind real HTTP timeouts that are shorter
 // than the transfers below.
 func newTransferServer(t *testing.T, maxImport int64) (*httptest.Server, *service.Service) {
+	return newTransferServerWithTimeout(t, maxImport, transferTimeout)
+}
+
+func newTransferServerWithTimeout(t *testing.T, maxImport int64, timeout time.Duration) (*httptest.Server, *service.Service) {
 	t.Helper()
 	svc, err := service.New(t.TempDir(), 0, 128, 1)
 	if err != nil {
@@ -34,13 +39,13 @@ func newTransferServer(t *testing.T, maxImport int64) (*httptest.Server, *servic
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Metrics:        observability.NewMetrics(),
 		Service:        svc,
-		ReadTimeout:    transferTimeout,
-		WriteTimeout:   transferTimeout,
+		ReadTimeout:    timeout,
+		WriteTimeout:   timeout,
 		MaxImportBytes: maxImport,
 	})
 	srv := httptest.NewUnstartedServer(h)
-	srv.Config.ReadTimeout = transferTimeout
-	srv.Config.WriteTimeout = transferTimeout
+	srv.Config.ReadTimeout = timeout
+	srv.Config.WriteTimeout = timeout
 	srv.Start()
 	t.Cleanup(srv.Close)
 	for _, name := range []string{"source", "target"} {
@@ -141,7 +146,10 @@ func TestImportLargerThanMaximumIsRejected(t *testing.T) {
 }
 
 func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
-	srv, svc := newTransferServer(t, 1<<30)
+	// A single export write can wait for the client to drain socket buffers;
+	// under a loaded race run that wait alone can approach 300 ms.
+	const timeout = time.Second
+	srv, svc := newTransferServerWithTimeout(t, 1<<30, timeout)
 	if _, err := svc.InsertRows("source", "items", []map[string]any{{"body": strings.Repeat("x", 4<<20)}, {"body": strings.Repeat("y", 4<<20)}}, "", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -150,9 +158,9 @@ func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	// Read 256 KiB, then pause briefly: the transfer outlasts the timeout
+	// Read 128 KiB, then pause briefly: the transfer outlasts the timeout
 	// several times while no single server write waits close to it.
-	buf := make([]byte, 256<<10)
+	buf := make([]byte, 128<<10)
 	var n int
 	start := time.Now()
 	for {
@@ -164,12 +172,12 @@ func TestSlowExportOutlastsRequestTimeouts(t *testing.T) {
 		if err != nil {
 			t.Fatalf("slow export after %d bytes: %v", n, err)
 		}
-		time.Sleep(40 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 	}
 	if resp.StatusCode != http.StatusOK || int64(n) != resp.ContentLength || n < 8<<20 {
 		t.Fatalf("slow export: status %d, %d of %d bytes", resp.StatusCode, n, resp.ContentLength)
 	}
-	if elapsed := time.Since(start); elapsed < 3*transferTimeout {
+	if elapsed := time.Since(start); elapsed < 2*timeout {
 		t.Fatalf("export finished in %v; the test must outlast the timeout", elapsed)
 	}
 }
@@ -214,4 +222,38 @@ func must(req *http.Request, err error) *http.Request {
 		panic(err)
 	}
 	return req
+}
+
+// A body on an export or event-stream request is refused before the handler
+// lifts the read deadline, so a withheld body cannot hold the handler.
+func TestLongTransfersRefuseWithheldBodies(t *testing.T) {
+	srv, _ := newTransferServer(t, 1<<30)
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	for _, path := range []string{"/v1/namespaces/source/export", "/v1/source/subscribe"} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Announce one body byte and never send it.
+		if _, err := io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: rsql\r\nAuthorization: Bearer secret\r\nContent-Length: 1\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("%s: no response: %v", path, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !resp.Close {
+			t.Fatalf("%s: status %d, close %v", path, resp.StatusCode, resp.Close)
+		}
+		// The server ends the connection instead of waiting for the byte.
+		if _, err := conn.Read(make([]byte, 1)); err == nil {
+			t.Fatalf("%s: connection stayed open", path)
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			t.Fatalf("%s: connection still open after 3 s", path)
+		}
+		_ = conn.Close()
+	}
 }

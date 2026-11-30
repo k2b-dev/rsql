@@ -396,6 +396,9 @@ func (h *apiHandler) duplicateNamespace(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *apiHandler) exportNamespace(w http.ResponseWriter, r *http.Request, ns string) {
+	if rejectRequestBody(w, r) {
+		return
+	}
 	path, err := h.service.ExportNamespace(ns)
 	if err != nil {
 		writeServiceError(w, err)
@@ -774,6 +777,9 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		tables = strings.Split(tablesParam, ",")
 	}
 
+	if rejectRequestBody(w, r) {
+		return
+	}
 	id, ch, err := h.service.Subscribe(ns, tables)
 	if err != nil {
 		writeServiceError(w, err)
