@@ -118,6 +118,19 @@ func normalizeNamespaceConfig(cfg domain.NamespaceConfig) (domain.NamespaceConfi
 	return cfg, nil
 }
 
+// rowStatementTimeout bounds each Row API write statement by the namespace
+// query_timeout, with the same default and ceiling as bound SQL.
+func rowStatementTimeout(db *sql.DB) (time.Duration, error) {
+	cfg := defaultNamespaceConfig()
+	if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
+		return 0, err
+	}
+	if cfg.QueryTimeout <= 0 {
+		return 10 * time.Second, nil
+	}
+	return min(time.Duration(cfg.QueryTimeout)*time.Millisecond, sqlite.MaxSQLDuration), nil
+}
+
 func configureNamespaceWrite(_ string, db *sql.DB) error {
 	if err := sqlite.EnsureInternalSchema(db); err != nil {
 		return err
@@ -561,8 +574,13 @@ func (s *Service) ImportNamespaceCSV(name, table string, src io.Reader, meta jso
 		if err := sqlite.EnsureInternalSchema(db); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.InsertRowsWithOptions(db, table, rows, sqlite.InsertOptions{
-			IncludeIDs: includeIDs,
+			StatementTimeout: timeout,
+			IncludeIDs:       includeIDs,
 		})
 		if err != nil {
 			return err
@@ -856,10 +874,15 @@ func (s *Service) InsertRows(ns, table string, rows []map[string]any, prefer str
 		if err := assertWritableTable(db, table, "insert into"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.InsertRowsWithOptions(db, table, rows, sqlite.InsertOptions{
-			Resolution:  prefer,
-			IncludeRows: prefer == "return=representation" || (hasSubscribers && len(rows) == 1),
-			IncludeIDs:  hasSubscribers && len(rows) > 1,
+			StatementTimeout: timeout,
+			Resolution:       prefer,
+			IncludeRows:      prefer == "return=representation" || (hasSubscribers && len(rows) == 1),
+			IncludeIDs:       hasSubscribers && len(rows) > 1,
 		})
 		if err != nil {
 			return err
@@ -897,6 +920,10 @@ func (s *Service) UpdateRow(ns, table string, id any, payload map[string]any, pr
 		if err := assertWritableTable(db, table, "update"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.UpdateRowsWithOptions(
 			db,
 			table,
@@ -904,7 +931,8 @@ func (s *Service) UpdateRow(ns, table string, id any, payload map[string]any, pr
 			`id = ?`,
 			[]any{id},
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation" || hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation" || hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -941,13 +969,18 @@ func (s *Service) DeleteRow(ns, table string, id any, prefer string, meta json.R
 		if err := assertWritableTable(db, table, "delete from"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.DeleteRowsWithOptions(
 			db,
 			table,
 			`id = ?`,
 			[]any{id},
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation" || hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation" || hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -992,6 +1025,10 @@ func (s *Service) BulkUpdate(ns, table string, query map[string][]string, payloa
 		if err := assertWritableTable(db, table, "update"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.UpdateRowsWithOptions(
 			db,
 			table,
@@ -999,8 +1036,9 @@ func (s *Service) BulkUpdate(ns, table string, query map[string][]string, payloa
 			where,
 			args,
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation",
-				IncludeIDs:  hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation",
+				IncludeIDs:       hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -1043,14 +1081,19 @@ func (s *Service) BulkDelete(ns, table string, query map[string][]string, prefer
 		if err := assertWritableTable(db, table, "delete from"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.DeleteRowsWithOptions(
 			db,
 			table,
 			where,
 			args,
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation",
-				IncludeIDs:  hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation",
+				IncludeIDs:       hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -1241,6 +1284,9 @@ func mapErr(err error) error {
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.ErrNotFound, 404, "resource not found")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return domain.NewError(domain.ErrSQLTimeout, 408, "statement exceeded the namespace query_timeout")
 	}
 	if errors.Is(err, sqlite.ErrValidation) {
 		return domain.NewError(domain.ErrValidationFailed, 400, err.Error())

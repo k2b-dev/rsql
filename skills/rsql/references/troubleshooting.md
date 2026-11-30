@@ -63,7 +63,8 @@ Compare:
 
 - caller timeout
 - server `query-timeout-ms`
-- namespace `query_timeout`
+- namespace `query_timeout` (bounds each bound-SQL statement and each Row API
+  write statement; expiry returns `408 sql_timeout`)
 - overview p50, p95, and p99 latency
 - Prometheus endpoint latency
 
