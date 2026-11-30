@@ -46,6 +46,8 @@ func TestBoundTransactionAndDDL(t *testing.T) {
 	}
 	for _, statement := range []string{
 		`ALTER TABLE records ADD COLUMN active INTEGER DEFAULT 1`,
+		// SQLite reports DROP COLUMN with the column name in the database slot.
+		`ALTER TABLE records DROP COLUMN active`,
 		`ALTER TABLE records RENAME TO renamed`,
 		`CREATE VIEW record_view AS SELECT value FROM renamed`,
 		`DROP VIEW record_view`,
@@ -108,6 +110,7 @@ func TestSQLAuthorizer(t *testing.T) {
 		`CREATE TABLE evil(value TEXT CHECK (load_extension(value)))`,
 		`CREATE TABLE evil(value TEXT REFERENCES _meta(entity_name))`,
 		`ALTER TABLE records RENAME TO _hidden`,
+		`ALTER TABLE _meta DROP COLUMN metadata_json`, `ALTER TABLE temp.records DROP COLUMN value`,
 		`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT escape`, `END`,
 		`INSERT INTO records(value) VALUES ('ok'); COMMIT`,
 		`SELECT 1 /* comment */`, "SELECT 1\x00; COMMIT",
