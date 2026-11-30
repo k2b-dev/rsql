@@ -82,6 +82,13 @@ func New(dataDir string, idleTimeout time.Duration, maxOpenNamespaces, namespace
 			sqlite.UnregisterNamespacePool(db)
 		},
 		OnWriteWait: collector.RecordWriteWait,
+		OpenSQL: func(path string, readOnly bool) (*sql.DB, error) {
+			conns := 1
+			if readOnly {
+				conns = namespaceReadConns
+			}
+			return sqlite.OpenSQLPool(path, readOnly, conns)
+		},
 	})
 	return s, nil
 }
@@ -1105,12 +1112,12 @@ func (s *Service) QueryContext(ctx context.Context, ns string, req sqlite.QueryR
 		return nil, err
 	}
 	var out any
-	err = s.ns.WithReadContext(ctx, ns, path, func(db *sql.DB) error {
+	err = s.ns.WithSQLReadContext(ctx, ns, path, func(db, sqlDB *sql.DB) error {
 		cfg := defaultNamespaceConfig()
 		if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
 			return err
 		}
-		result, err := sqlite.ExecuteReadOnlyContext(ctx, path, cfg, req)
+		result, err := sqlite.ExecuteReadOnlyOn(ctx, sqlDB, cfg, req)
 		if err != nil {
 			return err
 		}

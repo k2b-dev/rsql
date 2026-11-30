@@ -14,6 +14,9 @@ import (
 
 type sqlPolicy struct {
 	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
+	// dirty records that an authorized statement may have left state on the
+	// connection (row IDs, change counts, rebuilt indexes); the pool retires it.
+	dirty bool
 	// importing validates an uploaded file: every table compiles, and rsql's
 	// FTS indexes (checked by text first) may write and read their tables.
 	importing   bool
@@ -164,6 +167,13 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	}
 	if !allow {
 		return p.deny()
+	}
+	switch action {
+	case driver.AuthSelect, driver.AuthRecursive, driver.AuthRead, driver.AuthFunction, driver.AuthPragma, driver.AuthTransaction:
+	default:
+		if !p.checking {
+			p.dirty = true
+		}
 	}
 	return driver.AuthorizerOK
 }

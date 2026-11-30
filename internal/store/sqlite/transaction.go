@@ -73,10 +73,21 @@ type StatementError struct {
 func (e *StatementError) Error() string { return fmt.Sprintf("statement %d: %v", e.Index, e.Err) }
 func (e *StatementError) Unwrap() error { return e.Err }
 
-// ExecuteTransaction uses a short-lived physical connection, never a pooled one:
-// authorizer state, limits, transaction state, and last row IDs cannot leak to CRUD.
-// The caller must hold the namespace writer lock throughout this operation.
-func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceConfig, req TransactionRequest) (out TransactionResult, changes []SQLChange, err error) {
+// ExecuteTransaction runs req on a one-off SQL connection to path. The caller
+// must hold the namespace writer lock throughout this operation.
+func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceConfig, req TransactionRequest) (TransactionResult, []SQLChange, error) {
+	db, err := OpenSQLPool(path, false, 1)
+	if err != nil {
+		return TransactionResult{}, nil, err
+	}
+	defer db.Close()
+	return ExecuteTransactionOn(ctx, db, cfg, req)
+}
+
+// ExecuteTransactionOn runs req on the namespace's read-write SQL pool, never
+// on a CRUD connection: authorizer state, limits, transaction state, and last
+// row IDs cannot leak to CRUD. The caller must hold the namespace writer lock.
+func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceConfig, req TransactionRequest) (out TransactionResult, changes []SQLChange, err error) {
 	if len(req.Statements) == 0 || len(req.Statements) > MaxTransactionStatements {
 		return out, nil, domain.NewError(domain.ErrInvalidRequest, 400, "transaction requires 1 to 100 statements")
 	}
@@ -95,12 +106,18 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	if strings.EqualFold(cfg.JournalMode, "off") {
 		return out, nil, domain.NewError(domain.ErrSQLForbidden, 400, "SQL writes require a journal mode supported by defensive SQLite")
 	}
-	db, conn, policy, err := openSQLConnection(ctx, path, cfg, false)
+	conn, policy, release, err := acquireSQLConnection(ctx, db, cfg, false)
 	if err != nil {
 		return out, nil, err
 	}
-	defer db.Close()
-	defer conn.Close()
+	discard := false
+	defer func() {
+		// last_insert_rowid(), changes() and total_changes() belong to the
+		// connection. Only a connection on which nothing but reads was
+		// authorized serves the next request; anything else, even a failed
+		// statement, retires it.
+		release(discard || policy.dirty)
+	}()
 	control := func(ctx context.Context, command string) error {
 		policy.control = true
 		defer func() { policy.control = false }()
@@ -110,7 +127,13 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	if err = control(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return out, nil, err
 	}
-	defer func() { _ = control(context.Background(), "ROLLBACK") }()
+	defer func() {
+		// After COMMIT there is no transaction left to roll back. Any other
+		// failure leaves the connection in an unknown state.
+		if e := control(context.Background(), "ROLLBACK"); e != nil && !strings.Contains(e.Error(), "no transaction is active") {
+			discard = true
+		}
+	}()
 	out.Results = make([]StatementResult, 0, len(req.Statements))
 	budget := resultBudget{bytes: MaxSQLResultBytes, rows: MaxSQLResultRows}
 	statementTimeout := 10 * time.Second

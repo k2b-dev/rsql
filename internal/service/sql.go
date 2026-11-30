@@ -31,13 +31,13 @@ func (s *Service) Transaction(ctx context.Context, ns string, req sqlite.Transac
 	}
 	var out sqlite.TransactionResult
 	var changes []sqlite.SQLChange
-	err = s.ns.WithWriteContext(ctx, ns, path, func(db *sql.DB) error {
+	err = s.ns.WithSQLWriteContext(ctx, ns, path, func(db, sqlDB *sql.DB) error {
 		cfg := defaultNamespaceConfig()
 		if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
 			return err
 		}
 		var err error
-		out, changes, err = sqlite.ExecuteTransaction(ctx, path, cfg, req)
+		out, changes, err = sqlite.ExecuteTransactionOn(ctx, sqlDB, cfg, req)
 		if err == nil && len(changes) > 0 {
 			sqlite.InvalidateRuntime(db)
 		}
