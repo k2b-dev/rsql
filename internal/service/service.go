@@ -504,7 +504,9 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	}
 	var check string
 	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
-		return fmt.Errorf("check imported database: %w", err)
+		// A file SQLite cannot check (for example a schema it cannot load) is
+		// an invalid upload, not a server failure.
+		return domain.NewError(domain.ErrValidationFailed, 400, "invalid imported database: "+err.Error())
 	}
 	if check != "ok" {
 		return fmt.Errorf("invalid imported database: %s", check)

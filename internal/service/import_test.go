@@ -143,6 +143,16 @@ func TestImportRejectsUntrustedSchema(t *testing.T) {
 		"forged FTS index":            {`CREATE VIRTUAL TABLE "_fts_meta" USING fts5(metadata_json, content='_meta', content_rowid='id')`},
 		"FTS content _meta":           {`CREATE VIRTUAL TABLE meta_search USING fts5(metadata_json, content='_meta')`},
 		"other module":                {`CREATE VIRTUAL TABLE geo USING rtree(id, a, b)`},
+		"abbreviated FTS option":      {`CREATE VIRTUAL TABLE meta_short USING fts5(metadata_json, c='_meta')`},
+		"hidden virtual table": {`CREATE VIRTUAL TABLE hidden USING fts5(metadata_json, content='_meta')`, `PRAGMA writable_schema=ON`,
+			`UPDATE sqlite_schema SET sql = 'CREATE/**/VIRTUAL TABLE hidden USING fts5(metadata_json, content=''_meta'')' WHERE name = 'hidden'`,
+			`PRAGMA writable_schema=OFF`},
+		"hidden internal virtual table": {`CREATE VIRTUAL TABLE _hidden USING fts5(metadata_json, content='_meta')`, `PRAGMA writable_schema=ON`,
+			`UPDATE sqlite_schema SET sql = 'CREATE  VIRTUAL TABLE "_hidden" USING fts5(metadata_json, content=''_meta'')' WHERE name = '_hidden'`,
+			`PRAGMA writable_schema=OFF`},
+		"unloadable virtual table": {`PRAGMA writable_schema=ON`,
+			`INSERT INTO sqlite_schema VALUES ('table', 'ghost', 'ghost', 0, 'CREATE VIRTUAL TABLE ghost USING fts5(x)')`,
+			`PRAGMA writable_schema=OFF`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := svc.ImportNamespaceDB("target", bytes.NewReader(tamper(t, content, statements...)))

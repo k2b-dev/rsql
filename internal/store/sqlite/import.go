@@ -112,40 +112,38 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 	reserved := func(name string) bool {
 		return strings.HasPrefix(name, "_") || strings.HasPrefix(strings.ToLower(name), "sqlite_")
 	}
-	// Structured FTS index tables: the exact text rsql generates for the
-	// content table and the columns FTS5 reports.
-	ftsIndexes := make(map[string][3]string)
-	for _, o := range objects {
-		if o.typ != "table" || !virtualTableHead.MatchString(o.sql) {
-			continue
-		}
-		if fts5Definition.FindStringSubmatch(strings.TrimSpace(o.sql)) == nil {
-			return nil, nil, importRejected("only FTS5 virtual tables are supported")
-		}
-		m := ftsContentOption.FindStringSubmatch(o.sql)
-		if m == nil {
-			if reserved(o.name) {
-				return nil, nil, importRejected("unknown internal object " + o.name)
-			}
-			continue // application FTS5 table; validateSQLSchema checks it
-		}
-		columns, err := tableColumnNames(ctx, db, o.name)
-		if err != nil {
-			return nil, nil, err
-		}
-		content := strings.ReplaceAll(m[1], "''", "'")
-		vtab, triggers := ftsIndexSQL(o.name, content, columns)
-		if vtab != o.sql || !sqlObject(content) {
-			if reserved(o.name) {
-				return nil, nil, importRejected("unknown internal object " + o.name)
-			}
-			continue
-		}
-		ftsIndexes[o.name] = triggers
-	}
+	// PRAGMA table_list names every virtual table, however its definition is
+	// written. Each one is either a structured FTS index exactly as rsql
+	// generates it, or an application FTS5 table that passes the SQL policy.
 	kinds, err := tableKindsDB(ctx, db)
 	if err != nil {
 		return nil, nil, err
+	}
+	ftsIndexes := make(map[string][3]string)
+	for _, o := range objects {
+		if kinds[o.name] != "virtual" {
+			continue
+		}
+		if o.typ != "table" || fts5Definition.FindStringSubmatch(strings.TrimSpace(o.sql)) == nil {
+			return nil, nil, importRejected("only FTS5 virtual tables are supported")
+		}
+		if m := ftsContentOption.FindStringSubmatch(o.sql); m != nil {
+			columns, err := tableColumnNames(ctx, db, o.name)
+			if err != nil {
+				return nil, nil, err
+			}
+			content := strings.ReplaceAll(m[1], "''", "'")
+			if vtab, triggers := ftsIndexSQL(o.name, content, columns); vtab == o.sql && sqlObject(content) {
+				ftsIndexes[o.name] = triggers
+				continue
+			}
+		}
+		if reserved(o.name) {
+			return nil, nil, importRejected("unknown internal object " + o.name)
+		}
+		if err := validateFTS5Definition(o.sql); err != nil {
+			return nil, nil, err
+		}
 	}
 	var tables, indexes []string
 	for _, o := range objects {
