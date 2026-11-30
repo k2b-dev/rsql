@@ -178,3 +178,48 @@ func TestSQLQuotaTimeoutAndBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// ADD COLUMN verifies existing rows with a nested quick_check of the altered
+// table. The policy allows that check only inside ALTER TABLE.
+func TestSQLAddColumnToCheckedTables(t *testing.T) {
+	_, path := openTestDB(t)
+	run := func(statements ...string) error {
+		req := TransactionRequest{}
+		for _, s := range statements {
+			req.Statements = append(req.Statements, TransactionStatement{SQL: s, Mode: "query"})
+		}
+		_, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), req)
+		return err
+	}
+	if err := run(
+		`CREATE TABLE strict_items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (qty >= 0)) STRICT`,
+		`CREATE TABLE checked_items (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty >= 0))`,
+		`INSERT INTO strict_items(qty) VALUES (1)`,
+		`INSERT INTO checked_items(qty) VALUES (1)`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`ALTER TABLE strict_items ADD COLUMN note TEXT`,
+		`ALTER TABLE strict_items ADD COLUMN price INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0)`,
+		`ALTER TABLE strict_items ADD COLUMN doubled INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL`,
+		`ALTER TABLE checked_items ADD COLUMN note TEXT CHECK (length(note) < 10)`,
+	} {
+		if err := run(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := run(`ALTER TABLE strict_items ADD COLUMN bad INTEGER DEFAULT 1 CHECK (bad < 0)`); err == nil {
+		t.Fatal("ADD COLUMN must still reject existing rows that violate the new CHECK")
+	}
+	for _, statement := range []string{
+		`SELECT * FROM pragma_quick_check('strict_items')`,
+		`PRAGMA quick_check(strict_items)`,
+		`PRAGMA quick_check`,
+		`CREATE TABLE copied AS SELECT * FROM pragma_quick_check('strict_items')`,
+	} {
+		if err := run(statement); err == nil {
+			t.Fatalf("quick_check outside ALTER TABLE accepted: %s", statement)
+		}
+	}
+}
