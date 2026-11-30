@@ -186,3 +186,31 @@ func TestStoredBodiesAuthorizedOnPooledConnections(t *testing.T) {
 		t.Fatalf("_meta rows: %d %v", n, err)
 	}
 }
+
+// Validating a view swaps the pooled connection's authorizer for a while; the
+// connection must come back with the stored-body authorizer.
+func TestViewValidationRestoresStoredBodyAuthorizer(t *testing.T) {
+	db, _ := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`CREATE TABLE items (id INTEGER PRIMARY KEY, note TEXT)`,
+		`CREATE TRIGGER wipe AFTER INSERT ON items BEGIN DELETE FROM _meta; END`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := PutMeta(db, "namespace_config", "self", domain.NamespaceConfig{MaxDBSize: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateTableOrView(db, domain.TableCreateRequest{Type: "view", Name: "notes", SQL: `SELECT id, note FROM items`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO items (note) VALUES ('x')`); err == nil {
+		t.Fatal("trigger body ran without the stored-body authorizer after view validation")
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM _meta WHERE entity_type = 'namespace_config'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("_meta after view validation: %d %v", n, err)
+	}
+}

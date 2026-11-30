@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 
 	"github.com/k2b-dev/rsql/internal/domain"
 	driver "modernc.org/sqlite"
@@ -23,7 +24,13 @@ func validateViewSQL(conn *sql.Conn, query string) error {
 	if err := setSQLAuthorizer(conn, policy.authorize); err != nil {
 		return err
 	}
-	defer func() { _ = setSQLAuthorizer(conn, nil) }()
+	defer func() {
+		// conn belongs to a namespace pool: hand it back with the stored-body
+		// authorizer every pooled connection carries, or retire it.
+		if setSQLAuthorizer(conn, authorizeStoredBody) != nil {
+			_ = conn.Raw(func(any) error { return sqldriver.ErrBadConn })
+		}
+	}()
 	err = conn.Raw(func(c any) error {
 		ci, ok := c.(interface {
 			ColumnInfo(string) ([]driver.ColumnInfo, error)
