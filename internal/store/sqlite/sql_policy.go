@@ -13,7 +13,7 @@ import (
 )
 
 type sqlPolicy struct {
-	control, checking, dml, insert, schema, denied, internalWrite, readOnly bool
+	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
 	// importing validates an uploaded file: every table compiles, and rsql's
 	// FTS indexes (checked by text first) may write and read their tables.
 	importing   bool
@@ -82,7 +82,9 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	if p.schema && db == "temp" && a == "sqlite_temp_master" && (action == driver.AuthRead || action == driver.AuthUpdate) {
 		return driver.AuthorizerOK
 	}
-	if db != "" && db != "main" {
+	// SQLITE_ALTER_TABLE carries the database in a; for DROP COLUMN SQLite puts
+	// the column name in the database slot, so that action checks a instead.
+	if db != "" && db != "main" && action != driver.AuthAlterTable {
 		return p.deny()
 	}
 	switch action {
@@ -93,7 +95,10 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthFunction:
 		allow = sqlFunctions[strings.ToLower(b)]
 	case driver.AuthRead:
-		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema)
+		// ALTER TABLE ADD COLUMN verifies existing rows of STRICT, CHECK, NOT NULL
+		// and generated-column tables with a nested quick_check of that table.
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema) ||
+			(a == "pragma_quick_check" && p.alter)
 	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
 		// SQLite itself writes its schema catalog for DDL. Defensive mode prevents
 		// explicit catalog mutation, and writable_schema cannot be enabled.
@@ -135,6 +140,7 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthAlterTable:
 		allow = a == "main" && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		if allow {
+			p.alter = true
 			p.recordSchema(b)
 		}
 	case driver.AuthReindex:
@@ -145,6 +151,8 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 			allow = sqlObject(b)
 		case "page_count", "page_size", "freelist_count":
 			allow = b == ""
+		case "quick_check":
+			allow = p.alter && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		case "data_version":
 			// FTS5 reads it to notice changes from other connections.
 			allow = b == ""
