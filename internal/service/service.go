@@ -125,10 +125,16 @@ func rowStatementTimeout(db *sql.DB) (time.Duration, error) {
 	if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
 		return 0, err
 	}
-	if cfg.QueryTimeout <= 0 {
-		return 10 * time.Second, nil
+	return statementTimeout(cfg.QueryTimeout), nil
+}
+
+// statementTimeout clamps the milliseconds before converting them, so a huge
+// query_timeout cannot overflow into a negative, unbounded Duration.
+func statementTimeout(ms int) time.Duration {
+	if ms <= 0 {
+		return 10 * time.Second
 	}
-	return min(time.Duration(cfg.QueryTimeout)*time.Millisecond, sqlite.MaxSQLDuration), nil
+	return time.Duration(min(ms, int(sqlite.MaxSQLDuration/time.Millisecond))) * time.Millisecond
 }
 
 func configureNamespaceWrite(_ string, db *sql.DB) error {
