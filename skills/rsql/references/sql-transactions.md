@@ -145,9 +145,11 @@ FROM note_search WHERE note_search MATCH ? ORDER BY rank
 
 Only the `fts5` module is accepted. Its name follows the rules for other
 application objects, and an external `content` table must be an application
-table. FTS5 manages its shadow tables (`<name>_data`, `_idx`, `_content`,
+table. Write option names in full (`content`, not `c`); comments are not
+accepted in the definition. FTS5 manages its shadow tables (`<name>_data`, `_idx`, `_content`,
 `_docsize`, `_config`). They are read-only to SQL and appear in table
-listings like other application tables; do not write them through the row API. `DROP TABLE` on the FTS5 table removes them. FTS indexes created
+listings like other application tables. The row API refuses writes to FTS5
+tables and their shadow tables with `400`; write the FTS5 table through SQL. `DROP TABLE` on the FTS5 table removes them. FTS indexes created
 through the structured schema API are unchanged and stay internal.
 
 Only these PRAGMAs are accepted: `table_info`, `table_xinfo`, `index_info`,

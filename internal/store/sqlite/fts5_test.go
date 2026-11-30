@@ -70,6 +70,10 @@ func TestSQLApplicationFTS5(t *testing.T) {
 		`CREATE VIRTUAL TABLE leak6 USING fts5(detail_json, content='_schema_log')`,
 		`CREATE VIRTUAL TABLE leak7 USING fts5(sql, content='sqlite_schema')`,
 		`CREATE VIRTUAL TABLE leak8 USING fts5(name, content='_fts_people')`,
+		`CREATE VIRTUAL TABLE short1 USING fts5(metadata_json, c='_meta')`,
+		`CREATE VIRTUAL TABLE short2 USING fts5(metadata_json, CONT = "_meta")`,
+		`CREATE VIRTUAL TABLE short3 USING fts5(metadata_json, contentless_d=1)`,
+		`CREATE VIRTUAL TABLE quoted USING fts5(metadata_json, 'content'='_meta')`,
 		`INSERT INTO note_search_data VALUES (99, x'00')`,
 		`DROP TABLE note_search_data`,
 		`SELECT fts5(?)`,
@@ -83,5 +87,27 @@ func TestSQLApplicationFTS5(t *testing.T) {
 	}
 	if err := runSQL(t, path, `DROP TRIGGER note_search_insert`, `DROP TRIGGER note_search_delete`, `DROP TABLE note_search`); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A virtual table that reached the schema with unusual formatting is still
+// recognised by PRAGMA table_list and must pass the FTS5 checks; until it is
+// removed, schema changes in the namespace are refused.
+func TestSQLRecognisesVirtualTablesByKind(t *testing.T) {
+	db, path := openTestDB(t)
+	if _, err := db.Exec(`PRAGMA writable_schema=ON`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO sqlite_schema VALUES ('table', 'hidden', 'hidden', 0, 'CREATE/**/VIRTUAL TABLE hidden USING fts5(metadata_json, content=''_meta'')')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA writable_schema=OFF`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	err := runSQL(t, path, `CREATE TABLE later (id INTEGER PRIMARY KEY)`)
+	var e *domain.Error
+	if !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+		t.Fatalf("schema change beside a hidden virtual table: %v", err)
 	}
 }

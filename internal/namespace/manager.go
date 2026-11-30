@@ -279,7 +279,9 @@ func (m *Manager) readPool(h *handle) (*sql.DB, error) {
 		return h.readDB, nil
 	}
 
-	dsn := h.path + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
+	// Defensive mode keeps shadow tables, writable_schema and schema_version
+	// out of reach of any statement, including trigger bodies.
+	dsn := h.path + "?_defensive=true&_pragma=query_only(1)&_pragma=busy_timeout(5000)"
 	db, err := sql.Open(sqlite.NamespaceDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open namespace read pool: %w", err)
@@ -306,7 +308,7 @@ func (m *Manager) writePool(h *handle) (*sql.DB, error) {
 		return h.writeDB, nil
 	}
 
-	dsn := h.path + "?_pragma=busy_timeout(5000)"
+	dsn := h.path + "?_defensive=true&_pragma=busy_timeout(5000)"
 	db, err := sql.Open(sqlite.NamespaceDriver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open namespace write pool: %w", err)

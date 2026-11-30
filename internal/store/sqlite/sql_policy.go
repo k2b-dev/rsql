@@ -297,6 +297,12 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
 func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error {
 	p.checking = true
 	defer func() { p.checking = false }()
+	// PRAGMA table_list identifies virtual and shadow tables however their
+	// definition text is written.
+	kinds, err := tableKinds(ctx, conn)
+	if err != nil {
+		return p.sqlError(err)
+	}
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
@@ -339,7 +345,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if !p.existing[name] {
 			p.changes[name] = true
 		}
-		if typ == "table" && virtualTableHead.MatchString(definition) {
+		if typ == "table" && kinds[name] == "virtual" {
 			if err := validateFTS5Definition(definition); err != nil {
 				rows.Close()
 				return err
@@ -358,10 +364,6 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		return err
 	}
 	// FTS5 tables and their shadow tables are written only by FTS5 itself.
-	kinds, err := tableKinds(ctx, conn)
-	if err != nil {
-		return p.sqlError(err)
-	}
 	for name := range p.managedSQL {
 		if !seen[strings.ToLower(name)] {
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot remove structured schema objects")
@@ -482,8 +484,7 @@ func tableKinds(ctx context.Context, conn *sql.Conn) (map[string]string, error) 
 }
 
 var (
-	virtualTableHead = regexp.MustCompile(`(?i)^CREATE\s+VIRTUAL\s`)
-	fts5Definition   = regexp.MustCompile("(?is)^CREATE\\s+VIRTUAL\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:main\\s*\\.\\s*)?(?:\\w+|\"\\w+\"|`\\w+`|\\[\\w+\\])\\s+USING\\s+fts5\\s*\\((.*)\\)$")
+	fts5Definition = regexp.MustCompile("(?is)^CREATE\\s+VIRTUAL\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:main\\s*\\.\\s*)?(?:\\w+|\"\\w+\"|`\\w+`|\\[\\w+\\])\\s+USING\\s+fts5\\s*\\((.*)\\)$")
 )
 
 // validateFTS5Definition accepts FTS5 tables whose external content, if any,
@@ -494,9 +495,21 @@ func validateFTS5Definition(definition string) error {
 	if m == nil {
 		return domain.NewError(domain.ErrSQLForbidden, 400, "only FTS5 virtual tables are supported")
 	}
+	// FTS5 accepts any prefix of an option name ("c" means content), and
+	// comments would hide text from this check; neither is accepted.
+	if strings.Contains(m[1], "--") || strings.Contains(m[1], "/*") {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 definitions cannot contain comments")
+	}
 	for _, arg := range splitFTS5Args(m[1]) {
 		key, value, ok := strings.Cut(arg, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "content") {
+		if !ok {
+			continue // a column
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !fts5Options[key] {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 option names must be written in full")
+		}
+		if key != "content" {
 			continue
 		}
 		if table := dequoteFTS5(strings.TrimSpace(value)); table != "" && !sqlObject(table) {
@@ -504,6 +517,12 @@ func validateFTS5Definition(definition string) error {
 		}
 	}
 	return nil
+}
+
+var fts5Options = map[string]bool{
+	"prefix": true, "tokenize": true, "content": true, "content_rowid": true,
+	"contentless_delete": true, "contentless_unindexed": true, "columnsize": true,
+	"detail": true, "tokendata": true, "locale": true,
 }
 
 // splitFTS5Args splits on commas outside FTS5's quote forms.
