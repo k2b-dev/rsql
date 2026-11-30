@@ -102,7 +102,7 @@ func TestSQLAuthorizer(t *testing.T) {
 		`UPDATE main."_meta" SET metadata_json='{}'`,
 		`DELETE FROM _schema_log`, `PRAGMA table_info(_meta)`,
 		`CREATE TABLE _hidden(id INTEGER)`, `CREATE TEMP TABLE hidden(id INTEGER)`,
-		`CREATE VIRTUAL TABLE fts USING fts5(value)`,
+		`CREATE VIRTUAL TABLE fts USING rtree(id, a, b)`, `CREATE VIRTUAL TABLE _fts USING fts5(value)`,
 		`CREATE TRIGGER bad AFTER INSERT ON records BEGIN DELETE FROM _meta; END`,
 		`CREATE VIEW leak AS SELECT * FROM _meta`,
 		`CREATE VIEW leak AS SELECT load_extension('bad') AS value`,

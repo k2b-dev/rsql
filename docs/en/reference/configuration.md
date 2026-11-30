@@ -5,7 +5,7 @@ section: Operations
 order: 170
 description: Configure rsql through Cobra flags, environment variables, and dotenv files.
 tags: [configuration, cobra, viper]
-updated: 2026-07-27
+updated: 2026-11-30
 ---
 
 # Configuration
@@ -69,6 +69,8 @@ Server configuration controls the process. Each namespace separately stores
 [Namespace API](/en/reference/namespaces-api).
 
 Namespace `journal_mode` accepts SQLite's `delete`, `truncate`, `persist`,
-`memory`, `wal`, and `off` values (case-insensitive). Prefer `wal`; the SQL
-write/transaction routes use defensive SQLite connections and reject `off`.
-Unknown modes are rejected before storing configuration.
+`memory`, and `wal` values (case-insensitive). Prefer `wal`. All namespace
+connections run in SQLite's defensive mode, which does not support `off`; a new
+configuration with `off` is rejected, and a namespace that stored `off` earlier
+keeps its current journal mode. Unknown modes are rejected before storing
+configuration.

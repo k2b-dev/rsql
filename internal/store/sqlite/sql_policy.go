@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"regexp"
 	"strings"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -40,7 +41,7 @@ json_remove json_replace json_set json_type json_valid jsonb jsonb_array
 jsonb_extract jsonb_group_array jsonb_group_object jsonb_insert jsonb_object
 jsonb_patch jsonb_remove jsonb_replace jsonb_set -> ->>
 sqlite_rename_column sqlite_rename_table sqlite_rename_test sqlite_drop_column
-sqlite_rename_quotefix`) {
+sqlite_rename_quotefix match bm25 highlight snippet`) {
 		m[name] = true
 	}
 	return m
@@ -122,6 +123,12 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 		if allow {
 			p.recordSchema(b)
 		}
+	case driver.AuthCreateVTable, driver.AuthDropVTable:
+		// Only FTS5; validateSQLSchema checks its content table option.
+		allow = sqlObject(a) && strings.EqualFold(b, "fts5") && !p.managed[strings.ToLower(a)]
+		if allow {
+			p.recordSchema(a)
+		}
 	case driver.AuthAlterTable:
 		allow = a == "main" && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		if allow {
@@ -138,9 +145,14 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 			allow = b == ""
 		case "quick_check":
 			allow = p.alter && sqlObject(b) && !p.managed[strings.ToLower(b)]
+		case "data_version":
+			// FTS5 reads it to notice changes from other connections.
+			allow = b == ""
+		case "table_list":
+			allow = p.checking
 		}
 		// Attach/detach (including VACUUM INTO), transaction control, TEMP objects,
-		// virtual tables, ANALYZE and every unknown operation fail closed.
+		// other virtual-table modules, ANALYZE and every unknown operation fail closed.
 	}
 	if !allow {
 		return p.deny()
@@ -275,6 +287,12 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
 func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error {
 	p.checking = true
 	defer func() { p.checking = false }()
+	// PRAGMA table_list identifies virtual and shadow tables however their
+	// definition text is written.
+	kinds, err := tableKinds(ctx, conn)
+	if err != nil {
+		return p.sqlError(err)
+	}
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
@@ -317,6 +335,12 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 		if !p.existing[name] {
 			p.changes[name] = true
 		}
+		if typ == "table" && kinds[name] == "virtual" {
+			if err := validateFTS5Definition(definition); err != nil {
+				rows.Close()
+				return err
+			}
+		}
 		if typ == "view" {
 			views = append(views, name)
 		} else {
@@ -329,6 +353,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// FTS5 tables and their shadow tables are written only by FTS5 itself.
 	for name := range p.managedSQL {
 		if !seen[strings.ToLower(name)] {
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot remove structured schema objects")
@@ -362,6 +387,9 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	}
 	for _, table := range tables {
 		name := quotedIdentifier(table)
+		if kinds[table] == "virtual" || kinds[table] == "shadow" {
+			continue
+		}
 		if !p.managed[strings.ToLower(table)] {
 			// Compiling each write compiles its triggers; SET of every stored
 			// column also compiles UPDATE OF triggers.
@@ -423,4 +451,106 @@ func assignEveryColumn(ctx context.Context, conn *sql.Conn, quotedTable string) 
 		}
 	}
 	return strings.Join(set, ","), rows.Err()
+}
+
+// tableKinds maps main-schema names to PRAGMA table_list types (table, view,
+// virtual, shadow).
+func tableKinds(ctx context.Context, conn *sql.Conn) (map[string]string, error) {
+	rows, err := conn.QueryContext(ctx, "PRAGMA main.table_list")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	kinds := make(map[string]string)
+	for rows.Next() {
+		var schema, name, kind string
+		var columns, withoutRowid, strict int
+		if err := rows.Scan(&schema, &name, &kind, &columns, &withoutRowid, &strict); err != nil {
+			return nil, err
+		}
+		kinds[name] = kind
+	}
+	return kinds, rows.Err()
+}
+
+var (
+	fts5Definition = regexp.MustCompile("(?is)^CREATE\\s+VIRTUAL\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(?:main\\s*\\.\\s*)?(?:\\w+|\"\\w+\"|`\\w+`|\\[\\w+\\])\\s+USING\\s+fts5\\s*\\((.*)\\)$")
+)
+
+// validateFTS5Definition accepts FTS5 tables whose external content, if any,
+// is an application table. FTS5 reads that table on later queries without
+// the authorizer's statement context, so it is checked once here.
+func validateFTS5Definition(definition string) error {
+	m := fts5Definition.FindStringSubmatch(strings.TrimSpace(definition))
+	if m == nil {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "only FTS5 virtual tables are supported")
+	}
+	// FTS5 accepts any prefix of an option name ("c" means content), and
+	// comments would hide text from this check; neither is accepted.
+	if strings.Contains(m[1], "--") || strings.Contains(m[1], "/*") {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 definitions cannot contain comments")
+	}
+	for _, arg := range splitFTS5Args(m[1]) {
+		key, value, ok := strings.Cut(arg, "=")
+		if !ok {
+			continue // a column
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !fts5Options[key] {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 option names must be written in full")
+		}
+		if key != "content" {
+			continue
+		}
+		if table := dequoteFTS5(strings.TrimSpace(value)); table != "" && !sqlObject(table) {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 content must be an application table")
+		}
+	}
+	return nil
+}
+
+var fts5Options = map[string]bool{
+	"prefix": true, "tokenize": true, "content": true, "content_rowid": true,
+	"contentless_delete": true, "contentless_unindexed": true, "columnsize": true,
+	"detail": true, "tokendata": true, "locale": true,
+}
+
+// splitFTS5Args splits on commas outside FTS5's quote forms.
+func splitFTS5Args(s string) []string {
+	var args []string
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '[':
+			quote = ']'
+		case c == ',':
+			args = append(args, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(args, s[start:])
+}
+
+func dequoteFTS5(v string) string {
+	if len(v) >= 2 {
+		switch q := v[0]; q {
+		case '\'', '"', '`':
+			if v[len(v)-1] == q {
+				return strings.ReplaceAll(v[1:len(v)-1], string([]byte{q, q}), string(q))
+			}
+		case '[':
+			if v[len(v)-1] == ']' {
+				return v[1 : len(v)-1]
+			}
+		}
+	}
+	return v
 }
