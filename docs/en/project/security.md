@@ -5,7 +5,7 @@ section: Project
 order: 220
 description: Deploy rsql within its authentication, network, SQL, and resource boundaries.
 tags: [security, authentication, deployment]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Security
@@ -27,9 +27,9 @@ identity provider or untrusted-code sandbox.
 ## SQL controls
 
 Schema and filter identifiers are validated. Values are parameterized. The
-query endpoint accepts only one constrained `SELECT` or `WITH` statement,
-rejects comments and semicolons, blocks write/DDL keywords, and blocks internal
-objects.
+query endpoint accepts one `SELECT` or `WITH` statement per entry and runs it
+on a read-only connection with `query_only` and the SQL authorizer, which
+reject writes, DDL, comments, several statements, and internal objects.
 
 The SQL write and transaction routes use an isolated defensive SQLite connection,
 a connection authorizer, bound values, quotas, and execution/result limits.
