@@ -5,7 +5,7 @@ section: API Reference
 order: 165
 description: Handle rsql authentication, request IDs, preferences, status codes, and stable error values.
 tags: [api, errors, headers]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Errors and Headers
@@ -55,6 +55,7 @@ Stable error codes include:
 | `sql_timeout` | `408` | SQL statement/request exceeded its deadline or was canceled |
 | `sql_limit_exceeded` | `413` | SQL request, parameter, result, or compilation budget exceeded |
 | `quota_exceeded` | `507` | Namespace page quota would be exceeded |
+| `import_too_large` | `413` | Import upload exceeds `max-import-bytes` |
 | `database_busy` | `503` | SQLite could not acquire required access |
 | `internal_error` | `500` | Unexpected server failure |
 

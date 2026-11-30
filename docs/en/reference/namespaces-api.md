@@ -142,8 +142,11 @@ curl -X POST \
   -F 'file=@contacts.csv'
 ```
 
-The multipart parser keeps up to 64 MiB in memory and may spill larger parts to
-temporary files. Database import validates the uploaded SQLite file and quota
+The `file` part streams to a temporary file next to the namespace database;
+CSV rows are read into memory before insertion. Uploads above
+`max-import-bytes` fail with `413`, `import_too_large`. The request is bounded
+by progress, not by its total duration: each read must arrive within
+`read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.
 
 An imported file must contain only a schema that rsql or bound SQL could have
