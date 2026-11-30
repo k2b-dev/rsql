@@ -51,9 +51,20 @@ func ExecuteReadOnly(db *sql.DB, req QueryRequest) (any, error) {
 	return ExecuteReadOnlyContext(context.Background(), path, domain.NamespaceConfig{}, req)
 }
 
-// ExecuteReadOnlyContext keeps the legacy response and non-atomic batch contract
-// while using the same connection policy, deadlines and budgets as transactions.
+// ExecuteReadOnlyContext runs req on a one-off read-only SQL connection to path.
 func ExecuteReadOnlyContext(ctx context.Context, path string, cfg domain.NamespaceConfig, req QueryRequest) (any, error) {
+	db, err := OpenSQLPool(path, true, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return ExecuteReadOnlyOn(ctx, db, cfg, req)
+}
+
+// ExecuteReadOnlyOn keeps the legacy response and non-atomic batch contract
+// while using the same connection policy, deadlines and budgets as transactions.
+// db is the namespace's read-only SQL pool.
+func ExecuteReadOnlyOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceConfig, req QueryRequest) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, MaxSQLDuration)
 	defer cancel()
 	encoded, err := json.Marshal(req)
@@ -73,12 +84,11 @@ func ExecuteReadOnlyContext(ctx context.Context, path string, cfg domain.Namespa
 			return nil, err
 		}
 	}
-	db, conn, policy, err := openSQLConnection(ctx, path, cfg, true)
+	conn, policy, release, err := acquireSQLConnection(ctx, db, cfg, true)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	defer conn.Close()
+	defer release(false)
 	budget := resultBudget{bytes: MaxSQLResultBytes, rows: MaxSQLResultRows}
 	timeout := 10 * time.Second
 	if cfg.QueryTimeout > 0 {

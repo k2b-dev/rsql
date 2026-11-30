@@ -24,6 +24,10 @@ type Config struct {
 	OnReadClose  func(name, path string, db *sql.DB)
 	OnWriteClose func(name, path string, db *sql.DB)
 	OnWriteWait  func(name string, wait time.Duration)
+	// OpenSQL opens the isolated connection pool for bound SQL on a namespace
+	// file. The handle keeps it, so SQLite parses the schema once per
+	// connection rather than once per request, and closes it with the handle.
+	OpenSQL func(path string, readOnly bool) (*sql.DB, error)
 }
 
 type openCall struct {
@@ -36,6 +40,7 @@ type handle struct {
 	path       string
 	readDB     *sql.DB
 	writeDB    *sql.DB
+	sqlDB      [2]*sql.DB // isolated bound-SQL pools: [0] read-write, [1] read-only
 	poolsMu    sync.Mutex
 	lifecycle  sync.RWMutex
 	writeSlot  chan struct{}
@@ -326,6 +331,50 @@ func (m *Manager) writePool(h *handle) (*sql.DB, error) {
 	return db, nil
 }
 
+func (m *Manager) sqlPool(h *handle, readOnly bool) (*sql.DB, error) {
+	if m.cfg.OpenSQL == nil {
+		return nil, errors.New("namespace SQL pools are not configured")
+	}
+	i := 0
+	if readOnly {
+		i = 1
+	}
+	h.poolsMu.Lock()
+	defer h.poolsMu.Unlock()
+	if h.sqlDB[i] == nil {
+		db, err := m.cfg.OpenSQL(h.path, readOnly)
+		if err != nil {
+			return nil, fmt.Errorf("open namespace SQL pool: %w", err)
+		}
+		h.sqlDB[i] = db
+	}
+	return h.sqlDB[i], nil
+}
+
+// WithSQLReadContext is WithReadContext that also passes the namespace's
+// read-only SQL pool.
+func (m *Manager) WithSQLReadContext(ctx context.Context, name, path string, fn func(crud, sqlDB *sql.DB) error) error {
+	return m.withRead(ctx, name, path, func(h *handle, readDB *sql.DB) error {
+		sqlDB, err := m.sqlPool(h, true)
+		if err != nil {
+			return err
+		}
+		return fn(readDB, sqlDB)
+	})
+}
+
+// WithSQLWriteContext is WithWriteContext that also passes the namespace's
+// read-write SQL pool; the writer slot makes its use exclusive.
+func (m *Manager) WithSQLWriteContext(ctx context.Context, name, path string, fn func(crud, sqlDB *sql.DB) error) error {
+	return m.withWrite(ctx, name, path, func(h *handle, writeDB *sql.DB) error {
+		sqlDB, err := m.sqlPool(h, false)
+		if err != nil {
+			return err
+		}
+		return fn(writeDB, sqlDB)
+	})
+}
+
 // WithRead executes fn under the pinned namespace read lock.
 func (m *Manager) WithRead(name, path string, fn func(*sql.DB) error) error {
 	return m.WithReadContext(context.Background(), name, path, fn)
@@ -334,6 +383,10 @@ func (m *Manager) WithRead(name, path string, fn func(*sql.DB) error) error {
 // WithReadContext bounds both pooled and isolated SQL readers by ReadConns.
 // Waiting for a slot is cancellable and keeps the namespace handle pinned.
 func (m *Manager) WithReadContext(ctx context.Context, name, path string, fn func(*sql.DB) error) error {
+	return m.withRead(ctx, name, path, func(_ *handle, db *sql.DB) error { return fn(db) })
+}
+
+func (m *Manager) withRead(ctx context.Context, name, path string, fn func(*handle, *sql.DB) error) error {
 	h, err := m.getOrOpenPinned(name, path)
 	if err != nil {
 		return err
@@ -355,7 +408,7 @@ func (m *Manager) WithReadContext(ctx context.Context, name, path string, fn fun
 	if err != nil {
 		return err
 	}
-	return fn(readDB)
+	return fn(h, readDB)
 }
 
 // WithWrite executes fn under the pinned namespace write lock.
@@ -365,6 +418,10 @@ func (m *Manager) WithWrite(name, path string, fn func(*sql.DB) error) error {
 
 // WithWriteContext bounds the wait for a namespace writer by ctx.
 func (m *Manager) WithWriteContext(ctx context.Context, name, path string, fn func(*sql.DB) error) error {
+	return m.withWrite(ctx, name, path, func(_ *handle, db *sql.DB) error { return fn(db) })
+}
+
+func (m *Manager) withWrite(ctx context.Context, name, path string, fn func(*handle, *sql.DB) error) error {
 	h, err := m.getOrOpenPinned(name, path)
 	if err != nil {
 		return err
@@ -392,7 +449,7 @@ func (m *Manager) WithWriteContext(ctx context.Context, name, path string, fn fu
 	if err != nil {
 		return err
 	}
-	return fn(writeDB)
+	return fn(h, writeDB)
 }
 
 // CloseHandle closes and removes a namespace handle from the manager.
@@ -436,6 +493,11 @@ func (h *handle) closePools() error {
 	}
 	if h.writeDB != nil {
 		errs = append(errs, h.writeDB.Close())
+	}
+	for _, db := range h.sqlDB {
+		if db != nil {
+			errs = append(errs, db.Close())
+		}
 	}
 	return errors.Join(errs...)
 }

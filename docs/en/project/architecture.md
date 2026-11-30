@@ -5,7 +5,7 @@ section: Project
 order: 190
 description: Understand the rsql process, package boundaries, storage layout, and request flow.
 tags: [architecture, internals, go]
-updated: 2026-07-27
+updated: 2026-11-30
 ---
 
 # Architecture
@@ -57,8 +57,13 @@ control-plane operations use the registry for lifecycle metadata.
 
 ## Concurrency
 
-Each namespace lazily opens one serialized writer and a small read pool. A
-read-only namespace does not retain a writer connection. Independent namespaces
+Each namespace lazily opens one serialized writer and a small read pool. Bound
+SQL uses separate connections of its own: one read-write connection under the
+same writer lock and a read-only pool of the namespace read size. They stay
+open with the namespace, so SQLite parses a large schema once per connection,
+not once per request; each request installs its own authorizer, limits, and
+namespace configuration. A read-only namespace does not retain a writer
+connection. Independent namespaces
 can execute concurrently. This matches SQLite's single-writer model while
 avoiding a server-wide database lock.
 

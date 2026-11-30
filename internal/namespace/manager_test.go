@@ -465,3 +465,43 @@ func TestReadCanRunDuringWrite(t *testing.T) {
 		t.Fatalf("writer: %v", err)
 	}
 }
+
+// SQL pools live with the namespace handle: reused across calls, closed and
+// replaced when the handle closes.
+func TestSQLPoolsFollowTheHandle(t *testing.T) {
+	var opened atomic.Int32
+	m := NewManager(Config{ReadConns: 2, OpenSQL: func(path string, readOnly bool) (*sql.DB, error) {
+		opened.Add(1)
+		return sql.Open("sqlite", path)
+	}})
+	defer m.Close()
+	path := filepath.Join(t.TempDir(), "ns.db")
+	var pools []*sql.DB
+	keep := func(_, sqlDB *sql.DB) error {
+		pools = append(pools, sqlDB)
+		return sqlDB.Ping()
+	}
+	for range 2 {
+		if err := m.WithSQLWriteContext(t.Context(), "n1", path, keep); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.WithSQLReadContext(t.Context(), "n1", path, keep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pools[0] != pools[2] || pools[1] != pools[3] || pools[0] == pools[1] || opened.Load() != 2 {
+		t.Fatalf("SQL pools not reused per handle and mode: opened %d", opened.Load())
+	}
+	if err := m.CloseHandle("n1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pools[0].Ping(); err == nil {
+		t.Fatal("SQL pool survived its handle")
+	}
+	if err := m.WithSQLWriteContext(t.Context(), "n1", path, keep); err != nil {
+		t.Fatal(err)
+	}
+	if pools[4] == pools[0] || opened.Load() != 3 {
+		t.Fatal("closed handle reused its SQL pool")
+	}
+}
