@@ -68,8 +68,10 @@ strict validation; user values must remain bound parameters.
 
 ## Read-only SQL
 
-`internal/store/sqlite.ExecuteReadOnly` accepts a single query or a batch. It
-rejects non-read-only statements and access to internal objects. This is
+`internal/store/sqlite.ExecuteReadOnly` accepts a single query or a batch of
+`SELECT`/`WITH` statements. A read-only connection and the SQL authorizer
+reject writes and access to internal objects; functions such as `replace()`
+work. This is
 defense in depth for a trusted backend caller, not a sandbox for hostile SQL.
 
 ## Storage quotas

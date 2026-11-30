@@ -5,7 +5,7 @@ section: Concepts
 order: 50
 description: Use read-only SQL, SSE change events, and the schema changelog.
 tags: [sql, sse, changelog]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Queries and Realtime
@@ -16,8 +16,10 @@ parameterized read-only SQL, and server-sent change events.
 ## Read-only SQL
 
 `POST /v1/{namespace}/query` accepts one statement or a batch. Statements must
-begin with `SELECT` or `WITH`. Semicolons, SQL comments, write/DDL keywords,
-pragmas, attachments, and references to internal objects are rejected.
+begin with `SELECT` or `WITH` and run on a read-only connection under the SQL
+authorizer. Writes, DDL, pragmas, attachments, SQL comments, several statements
+in one entry, and references to internal objects are rejected. Functions such
+as `replace()` and literals that contain SQL keywords are ordinary values.
 
 The endpoint is intended for joins and aggregations that do not fit the row-list
 grammar. It is not a general SQLite administration endpoint.
