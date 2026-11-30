@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -72,10 +73,21 @@ type StatementError struct {
 func (e *StatementError) Error() string { return fmt.Sprintf("statement %d: %v", e.Index, e.Err) }
 func (e *StatementError) Unwrap() error { return e.Err }
 
-// ExecuteTransaction uses a short-lived physical connection, never a pooled one:
-// authorizer state, limits, transaction state, and last row IDs cannot leak to CRUD.
-// The caller must hold the namespace writer lock throughout this operation.
-func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceConfig, req TransactionRequest) (out TransactionResult, changes []SQLChange, err error) {
+// ExecuteTransaction runs req on a one-off SQL connection to path. The caller
+// must hold the namespace writer lock throughout this operation.
+func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceConfig, req TransactionRequest) (TransactionResult, []SQLChange, error) {
+	db, err := OpenSQLPool(path, false, 1)
+	if err != nil {
+		return TransactionResult{}, nil, err
+	}
+	defer db.Close()
+	return ExecuteTransactionOn(ctx, db, cfg, req)
+}
+
+// ExecuteTransactionOn runs req on the namespace's read-write SQL pool, never
+// on a CRUD connection: authorizer state, limits, transaction state, and last
+// row IDs cannot leak to CRUD. The caller must hold the namespace writer lock.
+func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceConfig, req TransactionRequest) (out TransactionResult, changes []SQLChange, err error) {
 	if len(req.Statements) == 0 || len(req.Statements) > MaxTransactionStatements {
 		return out, nil, domain.NewError(domain.ErrInvalidRequest, 400, "transaction requires 1 to 100 statements")
 	}
@@ -94,12 +106,18 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	if strings.EqualFold(cfg.JournalMode, "off") {
 		return out, nil, domain.NewError(domain.ErrSQLForbidden, 400, "SQL writes require a journal mode supported by defensive SQLite")
 	}
-	db, conn, policy, err := openSQLConnection(ctx, path, cfg, false)
+	conn, policy, release, err := acquireSQLConnection(ctx, db, cfg, false)
 	if err != nil {
 		return out, nil, err
 	}
-	defer db.Close()
-	defer conn.Close()
+	discard := false
+	defer func() {
+		// last_insert_rowid(), changes() and total_changes() belong to the
+		// connection. Only a connection on which nothing but reads was
+		// authorized serves the next request; anything else, even a failed
+		// statement, retires it.
+		release(discard || policy.dirty)
+	}()
 	control := func(ctx context.Context, command string) error {
 		policy.control = true
 		defer func() { policy.control = false }()
@@ -109,7 +127,13 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	if err = control(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return out, nil, err
 	}
-	defer func() { _ = control(context.Background(), "ROLLBACK") }()
+	defer func() {
+		// After COMMIT there is no transaction left to roll back. Any other
+		// failure leaves the connection in an unknown state.
+		if e := control(context.Background(), "ROLLBACK"); e != nil && !strings.Contains(e.Error(), "no transaction is active") {
+			discard = true
+		}
+	}()
 	out.Results = make([]StatementResult, 0, len(req.Statements))
 	budget := resultBudget{bytes: MaxSQLResultBytes, rows: MaxSQLResultRows}
 	statementTimeout := 10 * time.Second
@@ -118,7 +142,7 @@ func ExecuteTransaction(ctx context.Context, path string, cfg domain.NamespaceCo
 	}
 	for i, st := range req.Statements {
 		statementCtx, cancel := context.WithTimeout(ctx, statementTimeout)
-		policy.dml, policy.insert, policy.schema, policy.denied = false, false, false, false
+		policy.dml, policy.insert, policy.schema, policy.alter, policy.denied = false, false, false, false, false
 		result, e := executeSQLStatement(statementCtx, conn, policy, st, &budget)
 		if e == nil && policy.schema {
 			e = validateSQLSchema(statementCtx, conn, policy)
@@ -235,12 +259,23 @@ func validateSQLStatement(st TransactionStatement) error {
 			return domain.NewError(domain.ErrInvalidRequest, 400, "SQL parameters must be scalar values")
 		}
 	}
-	// This is only statement framing. Authorization is SQLite's responsibility.
-	// Quoted semicolons are values, while comments and multiple statements are rejected.
-	q := strings.TrimSpace(st.SQL)
+	return frameSQLStatement(st.SQL)
+}
+
+// frameSQLStatement checks that q is exactly one statement. This is only
+// statement framing; authorization is SQLite's responsibility. Quoted
+// semicolons are values, while comments and multiple statements are rejected.
+func frameSQLStatement(sql string) error {
+	q := strings.TrimSpace(sql)
 	if q == "" || strings.ContainsRune(q, 0) {
 		return domain.NewError(domain.ErrInvalidRequest, 400, "SQL statement is empty or contains NUL")
 	}
+	// CREATE TRIGGER is one statement whose BEGIN...END body ends each command
+	// with ';'. Only the body's closing END can directly follow a ';' (CASE ...
+	// END cannot start a command), so that END ends the statement; only one ';'
+	// may follow it.
+	trigger := triggerHead.MatchString(q)
+	afterSemicolon, closed := false, false
 	var quote byte
 	for i := 0; i < len(q); i++ {
 		c := q[i]
@@ -254,6 +289,25 @@ func validateSQLStatement(st TransactionStatement) error {
 			}
 			continue
 		}
+		if closed {
+			if c == ';' && i == len(q)-1 || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
+		}
+		if trigger && wordStart(c) && (i == 0 || !wordByte(q[i-1])) {
+			j := i
+			for j < len(q) && wordByte(q[j]) {
+				j++
+			}
+			closed = afterSemicolon && strings.EqualFold(q[i:j], "END")
+			afterSemicolon = false
+			i = j - 1
+			continue
+		}
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != ';' {
+			afterSemicolon = false
+		}
 		switch c {
 		case '\'', '"', '`':
 			quote = c
@@ -262,6 +316,10 @@ func validateSQLStatement(st TransactionStatement) error {
 		case '$', '@', ':', '#':
 			return domain.NewError(domain.ErrSQLForbidden, 400, "only positional SQL parameters are accepted")
 		case ';':
+			if trigger {
+				afterSemicolon = true
+				continue
+			}
 			if i != len(q)-1 {
 				return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
 			}
@@ -275,8 +333,17 @@ func validateSQLStatement(st TransactionStatement) error {
 			}
 		}
 	}
+	if trigger && !closed && strings.ContainsRune(q, ';') {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "one SQL statement per entry is required")
+	}
 	return nil
 }
+
+var triggerHead = regexp.MustCompile(`(?i)^CREATE\s+TRIGGER\s`)
+
+// SQLite treats bytes from 0x80 as identifier characters.
+func wordStart(c byte) bool { return c == '_' || c|0x20 >= 'a' && c|0x20 <= 'z' || c >= 0x80 }
+func wordByte(c byte) bool  { return wordStart(c) || c >= '0' && c <= '9' }
 
 type resultBudget struct{ bytes, rows int }
 

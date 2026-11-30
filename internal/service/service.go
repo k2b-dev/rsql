@@ -82,6 +82,13 @@ func New(dataDir string, idleTimeout time.Duration, maxOpenNamespaces, namespace
 			sqlite.UnregisterNamespacePool(db)
 		},
 		OnWriteWait: collector.RecordWriteWait,
+		OpenSQL: func(path string, readOnly bool) (*sql.DB, error) {
+			conns := 1
+			if readOnly {
+				conns = namespaceReadConns
+			}
+			return sqlite.OpenSQLPool(path, readOnly, conns)
+		},
 	})
 	return s, nil
 }
@@ -99,7 +106,11 @@ func defaultNamespaceConfig() domain.NamespaceConfig {
 func normalizeNamespaceConfig(cfg domain.NamespaceConfig) (domain.NamespaceConfig, error) {
 	cfg.JournalMode = strings.ToLower(cfg.JournalMode)
 	switch cfg.JournalMode {
-	case "", "delete", "truncate", "persist", "memory", "wal", "off":
+	case "", "delete", "truncate", "persist", "memory", "wal":
+	case "off":
+		// Namespace connections run in SQLite's defensive mode, which ignores
+		// journal_mode=OFF; refuse it instead of silently keeping another mode.
+		return domain.NamespaceConfig{}, domain.NewError(domain.ErrInvalidRequest, 400, "journal_mode off is not supported")
 	default:
 		return domain.NamespaceConfig{}, domain.NewError(domain.ErrInvalidRequest, 400, "invalid journal_mode")
 	}
@@ -116,6 +127,25 @@ func normalizeNamespaceConfig(cfg domain.NamespaceConfig) (domain.NamespaceConfi
 		)
 	}
 	return cfg, nil
+}
+
+// rowStatementTimeout bounds each Row API write statement by the namespace
+// query_timeout, with the same default and ceiling as bound SQL.
+func rowStatementTimeout(db *sql.DB) (time.Duration, error) {
+	cfg := defaultNamespaceConfig()
+	if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
+		return 0, err
+	}
+	return statementTimeout(cfg.QueryTimeout), nil
+}
+
+// statementTimeout clamps the milliseconds before converting them, so a huge
+// query_timeout cannot overflow into a negative, unbounded Duration.
+func statementTimeout(ms int) time.Duration {
+	if ms <= 0 {
+		return 10 * time.Second
+	}
+	return time.Duration(min(ms, int(sqlite.MaxSQLDuration/time.Millisecond))) * time.Millisecond
 }
 
 func configureNamespaceWrite(_ string, db *sql.DB) error {
@@ -406,8 +436,18 @@ func (s *Service) ExportNamespace(name string) (string, error) {
 	if err := os.MkdirAll(exportDir, 0o755); err != nil {
 		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export directory", err)
 	}
-	exportPath := filepath.Join(exportDir, fmt.Sprintf("%s-%d.db", name, time.Now().UTC().UnixNano()))
-	_ = os.Remove(exportPath)
+	// The snapshot name is random: no request value reaches the file system
+	// path, and concurrent exports never share a file. VACUUM INTO accepts
+	// the empty file CreateTemp leaves.
+	f, err := os.CreateTemp(exportDir, "export-*.db")
+	if err != nil {
+		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export file", err)
+	}
+	exportPath := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(exportPath)
+		return "", domain.WrapError(domain.ErrInternal, 500, "failed to create export file", err)
+	}
 
 	err = s.ns.WithWrite(name, rec.DBPath, func(db *sql.DB) error {
 		_, err := db.Exec(`VACUUM INTO ?`, exportPath)
@@ -486,29 +526,43 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 	return nil
 }
 
+// validateImportDatabase treats the uploaded file as untrusted: its schema is
+// checked before rsql writes the namespace configuration into it.
 func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
-	db, err := sql.Open("sqlite", path)
+	db, err := sqlite.OpenImportedDatabase(path)
 	if err != nil {
 		return fmt.Errorf("open imported database: %w", err)
 	}
-	db.SetMaxOpenConns(1)
 	defer db.Close()
 
+	// The first statements load the schema. A file SQLite cannot load or
+	// check is an invalid upload, not a server failure.
+	invalid := func(step string, err error) error {
+		if sqlite.IsInvalidFileError(err) {
+			return domain.NewError(domain.ErrValidationFailed, 400, "invalid imported database: "+err.Error())
+		}
+		return fmt.Errorf("%s imported database: %w", step, err)
+	}
 	if _, err := db.Exec("PRAGMA journal_mode = DELETE"); err != nil {
-		return fmt.Errorf("prepare imported database: %w", err)
+		return invalid("prepare", err)
+	}
+	var check string
+	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
+		return invalid("check", err)
+	}
+	if check != "ok" {
+		return fmt.Errorf("invalid imported database: %s", check)
 	}
 	if err := sqlite.EnsureInternalSchema(db); err != nil {
 		return err
 	}
-	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
+	defer cancel()
+	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
 		return err
 	}
-	var check string
-	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
-		return fmt.Errorf("check imported database: %w", err)
-	}
-	if check != "ok" {
-		return fmt.Errorf("invalid imported database: %s", check)
+	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+		return err
 	}
 	storage, err := sqlite.Storage(db, path, cfg.MaxDBSize)
 	if err != nil {
@@ -561,8 +615,13 @@ func (s *Service) ImportNamespaceCSV(name, table string, src io.Reader, meta jso
 		if err := sqlite.EnsureInternalSchema(db); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.InsertRowsWithOptions(db, table, rows, sqlite.InsertOptions{
-			IncludeIDs: includeIDs,
+			StatementTimeout: timeout,
+			IncludeIDs:       includeIDs,
 		})
 		if err != nil {
 			return err
@@ -856,10 +915,15 @@ func (s *Service) InsertRows(ns, table string, rows []map[string]any, prefer str
 		if err := assertWritableTable(db, table, "insert into"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.InsertRowsWithOptions(db, table, rows, sqlite.InsertOptions{
-			Resolution:  prefer,
-			IncludeRows: prefer == "return=representation" || (hasSubscribers && len(rows) == 1),
-			IncludeIDs:  hasSubscribers && len(rows) > 1,
+			StatementTimeout: timeout,
+			Resolution:       prefer,
+			IncludeRows:      prefer == "return=representation" || (hasSubscribers && len(rows) == 1),
+			IncludeIDs:       hasSubscribers && len(rows) > 1,
 		})
 		if err != nil {
 			return err
@@ -897,6 +961,10 @@ func (s *Service) UpdateRow(ns, table string, id any, payload map[string]any, pr
 		if err := assertWritableTable(db, table, "update"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.UpdateRowsWithOptions(
 			db,
 			table,
@@ -904,7 +972,8 @@ func (s *Service) UpdateRow(ns, table string, id any, payload map[string]any, pr
 			`id = ?`,
 			[]any{id},
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation" || hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation" || hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -941,13 +1010,18 @@ func (s *Service) DeleteRow(ns, table string, id any, prefer string, meta json.R
 		if err := assertWritableTable(db, table, "delete from"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.DeleteRowsWithOptions(
 			db,
 			table,
 			`id = ?`,
 			[]any{id},
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation" || hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation" || hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -992,6 +1066,10 @@ func (s *Service) BulkUpdate(ns, table string, query map[string][]string, payloa
 		if err := assertWritableTable(db, table, "update"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.UpdateRowsWithOptions(
 			db,
 			table,
@@ -999,8 +1077,9 @@ func (s *Service) BulkUpdate(ns, table string, query map[string][]string, payloa
 			where,
 			args,
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation",
-				IncludeIDs:  hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation",
+				IncludeIDs:       hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -1043,14 +1122,19 @@ func (s *Service) BulkDelete(ns, table string, query map[string][]string, prefer
 		if err := assertWritableTable(db, table, "delete from"); err != nil {
 			return err
 		}
+		timeout, err := rowStatementTimeout(db)
+		if err != nil {
+			return err
+		}
 		result, err := sqlite.DeleteRowsWithOptions(
 			db,
 			table,
 			where,
 			args,
 			sqlite.MutationOptions{
-				IncludeRows: prefer == "return=representation",
-				IncludeIDs:  hasSubscribers,
+				StatementTimeout: timeout,
+				IncludeRows:      prefer == "return=representation",
+				IncludeIDs:       hasSubscribers,
 			},
 		)
 		if err != nil {
@@ -1087,12 +1171,12 @@ func (s *Service) QueryContext(ctx context.Context, ns string, req sqlite.QueryR
 		return nil, err
 	}
 	var out any
-	err = s.ns.WithReadContext(ctx, ns, path, func(db *sql.DB) error {
+	err = s.ns.WithSQLReadContext(ctx, ns, path, func(db, sqlDB *sql.DB) error {
 		cfg := defaultNamespaceConfig()
 		if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
 			return err
 		}
-		result, err := sqlite.ExecuteReadOnlyContext(ctx, path, cfg, req)
+		result, err := sqlite.ExecuteReadOnlyOn(ctx, sqlDB, cfg, req)
 		if err != nil {
 			return err
 		}
@@ -1241,6 +1325,9 @@ func mapErr(err error) error {
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.ErrNotFound, 404, "resource not found")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return domain.NewError(domain.ErrSQLTimeout, 408, "statement exceeded the namespace query_timeout")
 	}
 	if errors.Is(err, sqlite.ErrValidation) {
 		return domain.NewError(domain.ErrValidationFailed, 400, err.Error())

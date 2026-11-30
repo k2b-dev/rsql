@@ -42,10 +42,13 @@ func RunServe(ctx context.Context, cfg config.Config) error {
 	defer svc.Close()
 
 	h := httpapi.NewHandler(httpapi.Dependencies{
-		Token:   cfg.APIToken,
-		Metrics: metrics,
-		Logger:  logger,
-		Service: svc,
+		Token:          cfg.APIToken,
+		Metrics:        metrics,
+		Logger:         logger,
+		Service:        svc,
+		ReadTimeout:    cfg.ReadTimeout,
+		WriteTimeout:   cfg.WriteTimeout,
+		MaxImportBytes: cfg.MaxImportBytes,
 	})
 
 	srv := &http.Server{

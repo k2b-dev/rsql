@@ -76,29 +76,86 @@ stand in for identifiers.
 
 Each entry contains one statement. A trailing semicolon is accepted; SQL
 comments and multiple statements in one entry are rejected. Semicolons inside
-quoted values are allowed. Use positional `?` or `?NNN` parameters; named
-parameters are not accepted.
+quoted values are allowed. `CREATE TRIGGER` is one entry including its
+`BEGIN … END` body: semicolons end the commands inside the body, and only one
+optional semicolon may follow the closing `END`. Use positional `?` or `?NNN`
+parameters; named parameters are not accepted.
 
 The connection authorizer permits ordinary namespace DML, tables, indexes,
-views, and table alterations. It denies:
+views, triggers on application tables, and table alterations, including
+`ADD COLUMN` and `DROP COLUMN`. It denies:
 
 - `ATTACH`, `DETACH`, `VACUUM`, transaction control, and savepoints;
-- temporary objects, triggers, virtual-table creation, and `ANALYZE`;
+- temporary objects, triggers on views, virtual-table modules other than
+  `fts5`, and `ANALYZE`;
 - internal objects beginning with `_`, including namespace configuration;
 - extension loading, filesystem functions, and functions outside the built-in
   allowlist in `internal/store/sqlite/sql_policy.go`;
-- changes to tables, views, or indexes owned by the structured schema API,
-  including indirect changes through renames or removed dependencies. Use that
-  API for their DDL so its metadata remains consistent;
+- changes to tables, views, indexes, or triggers owned by the structured
+  schema API, including triggers on its tables and indirect changes through
+  renames or removed dependencies. Use that API for their DDL so its metadata
+  remains consistent;
 - eponymous virtual tables other than `json_each` and `json_tree`.
 
 Raw DML uses SQLite constraints rather than the structured row API's logical
 type, formula, read-only-column, or timestamp rules. Tables with internal FTS
 triggers cannot be mutated through raw SQL; use the row API for those tables.
 
+### Triggers
+
+Triggers let an application keep rules next to its data: audit rows, locks,
+consistency checks, or search index updates.
+
+```sql
+CREATE TRIGGER invoice_lock BEFORE UPDATE ON invoice
+WHEN OLD.state = 'final'
+BEGIN
+  SELECT RAISE(ABORT, 'locked');
+END
+```
+
+A trigger body follows the same rules as a bound statement. SQLite checks it
+whenever it compiles the body: before the creating transaction commits, for
+every `INSERT`, `UPDATE` (including `UPDATE OF` columns), and `DELETE` trigger
+of the table, and again for each later statement on any connection, including
+row API writes. Create the objects a body uses before the trigger; a schema
+change that breaks an existing body is rejected. `RAISE(ABORT, …)` fails the
+statement with HTTP `409`, `conflict`, and the message.
+
+Bound SQL writes invalidate every table a trigger wrote. Row API events
+describe only the table that the request wrote.
+
+### Full-text search tables
+
+An application can own FTS5 tables next to its tables. Keep them current with
+triggers or explicit writes; search with `MATCH` and rank or mark results with
+`bm25`, `highlight`, and `snippet`.
+
+```sql
+CREATE VIRTUAL TABLE note_search USING fts5(
+  body, content='', contentless_delete=1,
+  tokenize='unicode61 remove_diacritics 2'
+)
+```
+
+```sql
+SELECT rowid, bm25(note_search) AS rank
+FROM note_search WHERE note_search MATCH ? ORDER BY rank
+```
+
+Only the `fts5` module is accepted. Its name follows the rules for other
+application objects, and an external `content` table must be an application
+table. Write option names in full (`content`, not `c`); comments are not
+accepted in the definition. FTS5 manages its shadow tables (`<name>_data`, `_idx`, `_content`,
+`_docsize`, `_config`). They are read-only to SQL and appear in table
+listings like other application tables. The row API refuses writes to FTS5
+tables and their shadow tables with `400`; write the FTS5 table through SQL. `DROP TABLE` on the FTS5 table removes them. FTS indexes created
+through the structured schema API are unchanged and stay internal.
+
 Only these PRAGMAs are accepted: `table_info`, `table_xinfo`, `index_info`,
 `index_xinfo`, `index_list`, and `foreign_key_list` for a non-internal object;
-and argument-free reads of `page_count`, `page_size`, and `freelist_count`.
+and argument-free reads of `page_count`, `page_size`, `freelist_count`, and
+`data_version`.
 Namespace `read_only` blocks both new routes, even for a read-only transaction.
 The existing `/query` route remains available for reads.
 
@@ -146,8 +203,10 @@ Read-only response shapes and batch semantics are unchanged. SQL requests that
 exceed the new input, output, or execution budgets now fail with a stable error
 instead of consuming unbounded resources. Review large-value queries and
 application retries before upgrading. Use pagination or exports for larger
-results. Existing stored views are checked transitively by SQL queries; a view
-using forbidden objects or functions must be replaced through the schema API.
+results. Stored view and trigger bodies are checked on every connection,
+including the row API. A body that uses forbidden objects or functions, for
+example from a database file built elsewhere, fails when a statement uses it;
+replace it through the schema API or bound SQL.
 
 The existing page-granular `config.max_db_size` applies to writes, indexes,
 schema changes, and their changelog records. A full namespace returns HTTP

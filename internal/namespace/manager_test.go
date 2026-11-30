@@ -113,8 +113,22 @@ func TestCollectIdleSkipsBusyNamespaceWithoutBlocking(t *testing.T) {
 // blocking pattern where collectIdle holds the manager mutex across a slow
 // db.Close() and stalls getOrOpen for unrelated namespaces.
 func TestCollectIdleDoesNotBlockOtherNamespaces(t *testing.T) {
-	m := NewManager(Config{IdleTimeout: 10 * time.Millisecond})
+	// The reaper closes "idle" while holding only that handle's lifecycle
+	// lock. Block it inside the close and require another namespace to open
+	// meanwhile: that proves m.mu is free without a wall-clock bound.
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	m := NewManager(Config{IdleTimeout: 10 * time.Millisecond, OnWriteClose: func(name, _ string, _ *sql.DB) {
+		if name == "idle" {
+			once.Do(func() { close(closing) })
+			<-release
+		}
+	}})
 	defer m.Close()
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock() // runs before m.Close, also when the test fails
 
 	idlePath := filepath.Join(t.TempDir(), "idle.db")
 	if err := m.WithWrite("idle", idlePath, func(db *sql.DB) error {
@@ -132,22 +146,26 @@ func TestCollectIdleDoesNotBlockOtherNamespaces(t *testing.T) {
 		m.collectIdle()
 		close(reaperDone)
 	}()
+	<-closing
 
-	// While the reaper runs, opening a *different* namespace must succeed
-	// quickly. Even if the reaper's db.Close() is slow, m.mu must be free.
 	otherPath := filepath.Join(t.TempDir(), "other.db")
-	begin := time.Now()
-	err := m.WithWrite("other", otherPath, func(db *sql.DB) error {
-		_, err := db.Exec(`CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)`)
-		return err
-	})
-	took := time.Since(begin)
-	if err != nil {
-		t.Fatalf("other namespace open: %v", err)
+	opened := make(chan error, 1)
+	go func() {
+		opened <- m.WithWrite("other", otherPath, func(db *sql.DB) error {
+			_, err := db.Exec(`CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY)`)
+			return err
+		})
+	}()
+	// The close of "idle" is still blocked here.
+	select {
+	case err := <-opened:
+		if err != nil {
+			t.Fatalf("other namespace open: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("other namespace open waited for the reaper's close")
 	}
-	if took > 100*time.Millisecond {
-		t.Fatalf("other namespace open blocked by reaper: %v", took)
-	}
+	unblock()
 	<-reaperDone
 }
 
@@ -463,5 +481,45 @@ func TestReadCanRunDuringWrite(t *testing.T) {
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatalf("writer: %v", err)
+	}
+}
+
+// SQL pools live with the namespace handle: reused across calls, closed and
+// replaced when the handle closes.
+func TestSQLPoolsFollowTheHandle(t *testing.T) {
+	var opened atomic.Int32
+	m := NewManager(Config{ReadConns: 2, OpenSQL: func(path string, readOnly bool) (*sql.DB, error) {
+		opened.Add(1)
+		return sql.Open("sqlite", path)
+	}})
+	defer m.Close()
+	path := filepath.Join(t.TempDir(), "ns.db")
+	var pools []*sql.DB
+	keep := func(_, sqlDB *sql.DB) error {
+		pools = append(pools, sqlDB)
+		return sqlDB.Ping()
+	}
+	for range 2 {
+		if err := m.WithSQLWriteContext(t.Context(), "n1", path, keep); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.WithSQLReadContext(t.Context(), "n1", path, keep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pools[0] != pools[2] || pools[1] != pools[3] || pools[0] == pools[1] || opened.Load() != 2 {
+		t.Fatalf("SQL pools not reused per handle and mode: opened %d", opened.Load())
+	}
+	if err := m.CloseHandle("n1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pools[0].Ping(); err == nil {
+		t.Fatal("SQL pool survived its handle")
+	}
+	if err := m.WithSQLWriteContext(t.Context(), "n1", path, keep); err != nil {
+		t.Fatal(err)
+	}
+	if pools[4] == pools[0] || opened.Load() != 3 {
+		t.Fatal("closed handle reused its SQL pool")
 	}
 }

@@ -52,9 +52,14 @@ Precedence is CLI flag, `RSQL_*` environment variable, then default.
 | `write-timeout-ms` | `15000` |
 | `idle-timeout-ms` | `120000` |
 | `shutdown-timeout-ms` | `10000` |
+| `max-import-bytes` | `8589934592` (8 GiB, `0` = no limit) |
 
 Environment keys replace hyphens with underscores and add `RSQL_`.
 `config print` emits a redacted effective configuration.
+
+Read and write timeouts bound whole requests, except database import, database
+export, and event streams: there each read or write must progress within the
+timeout. Imports above `max-import-bytes` fail with `413 import_too_large`.
 
 The loopback listener is a secure default. Bind a private interface only when
 the deployment already enforces the surrounding network boundary.

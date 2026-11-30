@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,6 +31,12 @@ type Dependencies struct {
 	Metrics *observability.Metrics
 	Logger  *slog.Logger
 	Service *service.Service
+	// ReadTimeout and WriteTimeout are the server's HTTP timeouts. Long
+	// transfers (database import and export, event streams) apply them to
+	// each read and write instead of the whole request.
+	ReadTimeout, WriteTimeout time.Duration
+	// MaxImportBytes bounds one uploaded import file; 0 means no bound.
+	MaxImportBytes int64
 }
 
 type ctxKey string
@@ -48,7 +55,7 @@ func NewHandler(dep Dependencies) http.Handler {
 		panic("service dependency is required")
 	}
 
-	h := &apiHandler{service: dep.Service, logger: dep.Logger}
+	h := &apiHandler{service: dep.Service, logger: dep.Logger, readTimeout: dep.ReadTimeout, writeTimeout: dep.WriteTimeout, maxImportBytes: dep.MaxImportBytes}
 
 	mux := http.NewServeMux()
 
@@ -72,8 +79,10 @@ func NewHandler(dep Dependencies) http.Handler {
 }
 
 type apiHandler struct {
-	service *service.Service
-	logger  *slog.Logger
+	service                   *service.Service
+	logger                    *slog.Logger
+	readTimeout, writeTimeout time.Duration
+	maxImportBytes            int64
 }
 
 func (h *apiHandler) handleV1(w http.ResponseWriter, r *http.Request) {
@@ -387,6 +396,9 @@ func (h *apiHandler) duplicateNamespace(w http.ResponseWriter, r *http.Request, 
 }
 
 func (h *apiHandler) exportNamespace(w http.ResponseWriter, r *http.Request, ns string) {
+	if rejectRequestBody(w, r) {
+		return
+	}
 	path, err := h.service.ExportNamespace(ns)
 	if err != nil {
 		writeServiceError(w, err)
@@ -397,7 +409,9 @@ func (h *apiHandler) exportNamespace(w http.ResponseWriter, r *http.Request, ns 
 	}()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.db"`, ns))
-	http.ServeFile(w, r, path)
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	http.ServeFile(progressWriter{w, rc, h.writeTimeout}, r, path)
 }
 
 // exportTable streams a single table as CSV. The endpoint accepts the same
@@ -443,40 +457,62 @@ func (h *apiHandler) exportTable(w http.ResponseWriter, r *http.Request, ns, tab
 	}
 }
 
+// importNamespace streams the uploaded file to the service; the request is
+// bounded by progress and MaxImportBytes rather than a total duration.
 func (h *apiHandler) importNamespace(w http.ResponseWriter, r *http.Request, ns string) {
-	if err := r.ParseMultipartForm(64 << 20); err != nil {
+	rc := http.NewResponseController(w)
+	// The response follows validation of the whole file.
+	_ = rc.SetWriteDeadline(time.Time{})
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{progressReader{r.Body, rc, h.readTimeout}, r.Body}
+	mr, err := r.MultipartReader()
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request", "invalid multipart form")
 		return
 	}
-	f, fh, err := r.FormFile("file")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "missing form file 'file'")
-		return
+	var part *multipart.Part
+	for {
+		part, err = mr.NextPart()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "missing form file 'file'")
+			return
+		}
+		if part.FormName() == "file" && part.FileName() != "" {
+			break
+		}
 	}
-	defer f.Close()
+	limited := &maxBytesReader{r: part, limit: h.maxImportBytes}
+	var file io.Reader = part
+	if h.maxImportBytes > 0 {
+		file = limited
+	}
 
 	table := r.URL.Query().Get("table")
-	ct := fh.Header.Get("Content-Type")
-	ext := strings.ToLower(filepath.Ext(fh.Filename))
+	ct := part.Header.Get("Content-Type")
+	ext := strings.ToLower(filepath.Ext(part.FileName()))
+	var result any
 	if ext == ".csv" || strings.Contains(ct, "csv") {
 		if table == "" {
 			writeError(w, http.StatusBadRequest, "invalid_request", "table query parameter required for csv import")
 			return
 		}
-		result, err := h.service.ImportNamespaceCSV(ns, table, f, nil)
-		if err != nil {
-			writeServiceError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
+		result, err = h.service.ImportNamespaceCSV(ns, table, file, nil)
+	} else {
+		err = h.service.ImportNamespaceDB(ns, file)
+		result = map[string]any{"imported": true, "type": "db"}
+	}
+	extendWrite(rc, h.writeTimeout)
+	if limited.exceeded {
+		writeError(w, http.StatusRequestEntityTooLarge, "import_too_large", "import exceeds the server's maximum import size")
 		return
 	}
-
-	if err := h.service.ImportNamespaceDB(ns, f); err != nil {
+	if err != nil {
 		writeServiceError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"imported": true, "type": "db"})
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (h *apiHandler) listTables(w http.ResponseWriter, _ *http.Request, ns string) {
@@ -741,6 +777,9 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		tables = strings.Split(tablesParam, ",")
 	}
 
+	if rejectRequestBody(w, r) {
+		return
+	}
 	id, ch, err := h.service.Subscribe(ns, tables)
 	if err != nil {
 		writeServiceError(w, err)
@@ -757,11 +796,21 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		writeError(w, http.StatusInternalServerError, "internal_error", "streaming not supported")
 		return
 	}
+	// The stream stays open until the client leaves. Each message (write and
+	// flush) must finish within the write timeout; between messages no write
+	// deadline is armed, since HTTP/2 would reset an idle stream on expiry.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	send := func(message string) {
+		extendWrite(rc, h.writeTimeout)
+		_, _ = io.WriteString(w, message)
+		flusher.Flush()
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 
 	// Flush headers immediately so clients can start consuming the stream
 	// before the first data event arrives.
-	_, _ = io.WriteString(w, ": connected\n\n")
-	flusher.Flush()
+	send(": connected\n\n")
 
 	keepAlive := time.NewTicker(25 * time.Second)
 	defer keepAlive.Stop()
@@ -771,8 +820,7 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 		case <-r.Context().Done():
 			return
 		case <-keepAlive.C:
-			_, _ = io.WriteString(w, ": keep-alive\n\n")
-			flusher.Flush()
+			send(": keep-alive\n\n")
 		case event, ok := <-ch:
 			if !ok {
 				return
@@ -781,9 +829,7 @@ func (h *apiHandler) subscribe(w http.ResponseWriter, r *http.Request, ns string
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\n", event.Action)
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-			flusher.Flush()
+			send(fmt.Sprintf("event: %s\ndata: %s\n\n", event.Action, payload))
 		}
 	}
 }
@@ -1088,6 +1134,9 @@ func (r *statusRecorder) Write(payload []byte) (int, error) {
 	r.bytes += int64(written)
 	return written, err
 }
+
+// Unwrap lets http.ResponseController reach the connection.
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {

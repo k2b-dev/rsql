@@ -5,7 +5,7 @@ section: API Reference
 order: 140
 description: Insert, read, update, delete, bulk mutate, and export typed rows.
 tags: [api, rows, csv]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Rows API
@@ -96,6 +96,14 @@ Single and bulk deletes return `204` by default. Send
 `Prefer: return=representation` for a `200` response containing deleted rows.
 Treat an unfiltered bulk delete as destructive and guard it in application
 code.
+
+## Write deadline
+
+Each insert, update, and delete statement, including the triggers it fires,
+runs under the namespace `query_timeout` (default 10,000 ms, at most 30,000 ms),
+like bound SQL. A statement that runs longer is interrupted and rolled back;
+the request fails with `408`, `sql_timeout`. Bulk writes and CSV imports apply
+the deadline to each statement they send, not to the whole request.
 
 ## CSV export
 

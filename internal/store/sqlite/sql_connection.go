@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	sqldriver "database/sql/driver"
 	"fmt"
 	"net/url"
 
@@ -11,9 +12,14 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
-// Raw SQL never runs on a pooled CRUD connection. Authorizer and limits belong
-// to this request alone, including the legacy read-only route.
-func openSQLConnection(ctx context.Context, path string, cfg domain.NamespaceConfig, readOnly bool) (*sql.DB, *sql.Conn, *sqlPolicy, error) {
+// OpenSQLPool opens the connections that bound SQL uses for one namespace
+// file. Raw SQL never runs on a CRUD connection. A pooled SQL connection keeps
+// SQLite's parsed schema between requests; each request installs its own
+// policy, limits and namespace configuration (acquireSQLConnection) and
+// removes its policy when it ends. A connection that ran a write is closed
+// after that request, so per-connection values such as last_insert_rowid()
+// never reach another request.
+func OpenSQLPool(path string, readOnly bool, conns int) (*sql.DB, error) {
 	file := &url.URL{Scheme: "file", Path: path}
 	dsn := file.String() + "?_defensive=true&_pragma=trusted_schema(OFF)&_pragma=temp_store(FILE)&_pragma=busy_timeout(1000)"
 	if readOnly {
@@ -21,29 +27,55 @@ func openSQLConnection(ctx context.Context, path string, cfg domain.NamespaceCon
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(max(1, conns))
+	db.SetMaxIdleConns(max(1, conns))
+	return db, nil
+}
+
+// openSQLConnection opens a one-off pool for callers without a namespace
+// handle; closing the returned *sql.DB releases everything.
+func openSQLConnection(ctx context.Context, path string, cfg domain.NamespaceConfig, readOnly bool) (*sql.DB, *sql.Conn, *sqlPolicy, error) {
+	db, err := OpenSQLPool(path, readOnly, 1)
+	if err != nil {
 		return nil, nil, nil, err
 	}
-	fail := func(err error) (*sql.DB, *sql.Conn, *sqlPolicy, error) {
+	conn, policy, _, err := acquireSQLConnection(ctx, db, cfg, readOnly)
+	if err != nil {
 		_ = db.Close()
 		return nil, nil, nil, err
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	return db, conn, policy, nil
+}
+
+// acquireSQLConnection takes one connection of an SQL pool for a request.
+// release(discard) removes the request's policy and returns the connection,
+// or drops it when its state is unknown.
+func acquireSQLConnection(ctx context.Context, db *sql.DB, cfg domain.NamespaceConfig, readOnly bool) (*sql.Conn, *sqlPolicy, func(discard bool), error) {
 	if !readOnly {
+		// The pool of a writable namespace has one connection, used under the
+		// writer slot; quota and pragmas follow the current configuration.
 		if cfg.BusyTimeout <= 0 || cfg.BusyTimeout > 1000 {
 			cfg.BusyTimeout = 1000
 		}
 		if err := ApplyNamespaceConfigContext(ctx, db, cfg); err != nil {
-			return fail(err)
+			return nil, nil, nil, err
 		}
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return fail(err)
+		return nil, nil, nil, err
 	}
-	failConn := func(err error) (*sql.DB, *sql.Conn, *sqlPolicy, error) {
+	release := func(discard bool) {
+		if setSQLAuthorizer(conn, nil) != nil || discard {
+			_ = conn.Raw(func(any) error { return sqldriver.ErrBadConn })
+		}
 		_ = conn.Close()
-		return fail(err)
+	}
+	fail := func(err error) (*sql.Conn, *sqlPolicy, func(bool), error) {
+		release(true)
+		return nil, nil, nil, err
 	}
 	for _, limit := range [][2]int{
 		{sqlite3.SQLITE_LIMIT_LENGTH, MaxSQLResultBytes},
@@ -57,18 +89,18 @@ func openSQLConnection(ctx context.Context, path string, cfg domain.NamespaceCon
 		{sqlite3.SQLITE_LIMIT_VDBE_OP, 100000},
 	} {
 		if _, err := driver.Limit(conn, limit[0], limit[1]); err != nil {
-			return failConn(err)
+			return fail(err)
 		}
 	}
 	policy, err := loadSQLPolicy(ctx, conn)
 	if err != nil {
-		return failConn(err)
+		return fail(err)
 	}
 	policy.readOnly = readOnly
 	if err := setSQLAuthorizer(conn, policy.authorize); err != nil {
-		return failConn(err)
+		return fail(err)
 	}
-	return db, conn, policy, nil
+	return conn, policy, release, nil
 }
 
 func setSQLAuthorizer(conn *sql.Conn, fn driver.AuthorizerFn) error {

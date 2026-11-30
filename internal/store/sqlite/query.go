@@ -4,28 +4,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/k2b-dev/rsql/internal/domain"
 )
 
-var forbiddenSQLKeywords = map[string]struct{}{
-	"INSERT":   {},
-	"UPDATE":   {},
-	"DELETE":   {},
-	"CREATE":   {},
-	"ALTER":    {},
-	"DROP":     {},
-	"REPLACE":  {},
-	"PRAGMA":   {},
-	"ATTACH":   {},
-	"DETACH":   {},
-	"VACUUM":   {},
-	"REINDEX":  {},
-	"TRUNCATE": {},
-}
+// The legacy route keeps its one-SELECT contract. Its connection is opened
+// read-only with query_only and the read policy authorizer, which decide what
+// the statement may touch; the text is not filtered for keywords.
+var selectHead = regexp.MustCompile(`(?i)^\s*(SELECT|WITH)\b`)
 
 // QueryStatement defines one query statement.
 type QueryStatement struct {
@@ -51,9 +41,20 @@ func ExecuteReadOnly(db *sql.DB, req QueryRequest) (any, error) {
 	return ExecuteReadOnlyContext(context.Background(), path, domain.NamespaceConfig{}, req)
 }
 
-// ExecuteReadOnlyContext keeps the legacy response and non-atomic batch contract
-// while using the same connection policy, deadlines and budgets as transactions.
+// ExecuteReadOnlyContext runs req on a one-off read-only SQL connection to path.
 func ExecuteReadOnlyContext(ctx context.Context, path string, cfg domain.NamespaceConfig, req QueryRequest) (any, error) {
+	db, err := OpenSQLPool(path, true, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return ExecuteReadOnlyOn(ctx, db, cfg, req)
+}
+
+// ExecuteReadOnlyOn keeps the legacy response and non-atomic batch contract
+// while using the same connection policy, deadlines and budgets as transactions.
+// db is the namespace's read-only SQL pool.
+func ExecuteReadOnlyOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceConfig, req QueryRequest) (any, error) {
 	ctx, cancel := context.WithTimeout(ctx, MaxSQLDuration)
 	defer cancel()
 	encoded, err := json.Marshal(req)
@@ -66,19 +67,23 @@ func ExecuteReadOnlyContext(ctx context.Context, path string, cfg domain.Namespa
 		statements = []QueryStatement{{SQL: req.SQL, Params: req.Params}}
 	}
 	for _, st := range statements {
-		if !isReadOnlyQuery(st.SQL) || referencesInternalObject(st.SQL) {
+		if !selectHead.MatchString(st.SQL) {
 			return nil, fmt.Errorf("sql_not_read_only")
 		}
 		if err := validateSQLStatement(TransactionStatement{SQL: st.SQL, Params: st.Params, Mode: "query"}); err != nil {
+			// Framing failures (several statements, comments) keep this route's code.
+			var e *domain.Error
+			if errors.As(err, &e) && e.Code == domain.ErrSQLForbidden {
+				return nil, domain.NewError(domain.ErrSQLNotReadOnly, 400, e.Message)
+			}
 			return nil, err
 		}
 	}
-	db, conn, policy, err := openSQLConnection(ctx, path, cfg, true)
+	conn, policy, release, err := acquireSQLConnection(ctx, db, cfg, true)
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
-	defer conn.Close()
+	defer release(false)
 	budget := resultBudget{bytes: MaxSQLResultBytes, rows: MaxSQLResultRows}
 	timeout := 10 * time.Second
 	if cfg.QueryTimeout > 0 {
@@ -104,62 +109,4 @@ func ExecuteReadOnlyContext(ctx context.Context, path string, cfg domain.Namespa
 		return map[string]any{"results": out}, nil
 	}
 	return out[0], nil
-}
-
-func isReadOnlyQuery(q string) bool {
-	raw := strings.TrimSpace(q)
-	if raw == "" {
-		return false
-	}
-	// Block multi-statement and comment-based bypasses.
-	if strings.Contains(raw, ";") || strings.Contains(raw, "--") || strings.Contains(raw, "/*") || strings.Contains(raw, "*/") {
-		return false
-	}
-
-	normalized := normalizeSQL(raw)
-	if normalized == "" {
-		return false
-	}
-	tokens := strings.Fields(normalized)
-	if len(tokens) == 0 {
-		return false
-	}
-	if tokens[0] != "SELECT" && tokens[0] != "WITH" {
-		return false
-	}
-	for _, token := range tokens {
-		if _, blocked := forbiddenSQLKeywords[token]; blocked {
-			return false
-		}
-	}
-	return true
-}
-
-func referencesInternalObject(q string) bool {
-	n := normalizeSQL(q)
-	parts := strings.Fields(n)
-	for _, p := range parts {
-		p = strings.Trim(p, `",;()`) // punctuation
-		if strings.HasPrefix(p, "_") {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeSQL(q string) string {
-	q = strings.TrimSpace(q)
-	q = strings.NewReplacer(
-		"\n", " ",
-		"\t", " ",
-		"\r", " ",
-		"(", " ( ",
-		")", " ) ",
-		",", " , ",
-	).Replace(q)
-	q = " " + strings.ToUpper(q) + " "
-	for strings.Contains(q, "  ") {
-		q = strings.ReplaceAll(q, "  ", " ")
-	}
-	return strings.TrimSpace(q)
 }

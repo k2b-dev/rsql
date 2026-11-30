@@ -5,7 +5,7 @@ section: Project
 order: 210
 description: Run deterministic fast and deep real-world rsql workloads.
 tags: [performance, benchmarks, profiling]
-updated: 2026-07-27
+updated: 2026-11-30
 ---
 
 # Performance Framework
@@ -100,6 +100,10 @@ namespaces into `synchronous=normal`.
 The two modes use the same binary, data, client load, and fixed-operation
 protocol. `normal` improved row throughput by 56% in this run. It is a
 durability tradeoff, not a free default.
+
+With `full`, every committed write waits for a WAL sync. On a typical virtual
+disk this sync can take several milliseconds and then dominates the latency of
+a single small write, through the row API and bound SQL alike.
 
 ## Process sharding
 

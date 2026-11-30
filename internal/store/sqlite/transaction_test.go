@@ -46,6 +46,8 @@ func TestBoundTransactionAndDDL(t *testing.T) {
 	}
 	for _, statement := range []string{
 		`ALTER TABLE records ADD COLUMN active INTEGER DEFAULT 1`,
+		// SQLite reports DROP COLUMN with the column name in the database slot.
+		`ALTER TABLE records DROP COLUMN active`,
 		`ALTER TABLE records RENAME TO renamed`,
 		`CREATE VIEW record_view AS SELECT value FROM renamed`,
 		`DROP VIEW record_view`,
@@ -100,7 +102,7 @@ func TestSQLAuthorizer(t *testing.T) {
 		`UPDATE main."_meta" SET metadata_json='{}'`,
 		`DELETE FROM _schema_log`, `PRAGMA table_info(_meta)`,
 		`CREATE TABLE _hidden(id INTEGER)`, `CREATE TEMP TABLE hidden(id INTEGER)`,
-		`CREATE VIRTUAL TABLE fts USING fts5(value)`,
+		`CREATE VIRTUAL TABLE fts USING rtree(id, a, b)`, `CREATE VIRTUAL TABLE _fts USING fts5(value)`,
 		`CREATE TRIGGER bad AFTER INSERT ON records BEGIN DELETE FROM _meta; END`,
 		`CREATE VIEW leak AS SELECT * FROM _meta`,
 		`CREATE VIEW leak AS SELECT load_extension('bad') AS value`,
@@ -108,6 +110,7 @@ func TestSQLAuthorizer(t *testing.T) {
 		`CREATE TABLE evil(value TEXT CHECK (load_extension(value)))`,
 		`CREATE TABLE evil(value TEXT REFERENCES _meta(entity_name))`,
 		`ALTER TABLE records RENAME TO _hidden`,
+		`ALTER TABLE _meta DROP COLUMN metadata_json`, `ALTER TABLE temp.records DROP COLUMN value`,
 		`BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT escape`, `END`,
 		`INSERT INTO records(value) VALUES ('ok'); COMMIT`,
 		`SELECT 1 /* comment */`, "SELECT 1\x00; COMMIT",
@@ -173,5 +176,72 @@ func TestSQLQuotaTimeoutAndBudgets(t *testing.T) {
 	defer cancel()
 	if _, _, err := ExecuteTransaction(ctx, path, sqlTestConfig(), TransactionRequest{Statements: []TransactionStatement{{SQL: `INSERT INTO records VALUES (?)`, Params: []any{"ok"}}}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ADD COLUMN verifies existing rows with a nested quick_check of the altered
+// table. The policy allows that check only inside ALTER TABLE.
+func TestSQLAddColumnToCheckedTables(t *testing.T) {
+	_, path := openTestDB(t)
+	run := func(statements ...string) error {
+		req := TransactionRequest{}
+		for _, s := range statements {
+			req.Statements = append(req.Statements, TransactionStatement{SQL: s, Mode: "query"})
+		}
+		_, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), req)
+		return err
+	}
+	if err := run(
+		`CREATE TABLE strict_items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL CHECK (qty >= 0)) STRICT`,
+		`CREATE TABLE checked_items (id INTEGER PRIMARY KEY, qty INTEGER CHECK (qty >= 0))`,
+		`INSERT INTO strict_items(qty) VALUES (1)`,
+		`INSERT INTO checked_items(qty) VALUES (1)`,
+	); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`ALTER TABLE strict_items ADD COLUMN note TEXT`,
+		`ALTER TABLE strict_items ADD COLUMN price INTEGER NOT NULL DEFAULT 0 CHECK (price >= 0)`,
+		`ALTER TABLE strict_items ADD COLUMN doubled INTEGER GENERATED ALWAYS AS (qty * 2) VIRTUAL`,
+		`ALTER TABLE checked_items ADD COLUMN note TEXT CHECK (length(note) < 10)`,
+	} {
+		if err := run(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	if err := run(`ALTER TABLE strict_items ADD COLUMN bad INTEGER DEFAULT 1 CHECK (bad < 0)`); err == nil {
+		t.Fatal("ADD COLUMN must still reject existing rows that violate the new CHECK")
+	}
+	for _, statement := range []string{
+		`SELECT * FROM pragma_quick_check('strict_items')`,
+		`PRAGMA quick_check(strict_items)`,
+		`PRAGMA quick_check`,
+		`CREATE TABLE copied AS SELECT * FROM pragma_quick_check('strict_items')`,
+	} {
+		if err := run(statement); err == nil {
+			t.Fatalf("quick_check outside ALTER TABLE accepted: %s", statement)
+		}
+	}
+}
+
+// Query-mode transaction entries are checked by the authorizer only, like the
+// read route: functions and literals named like SQL keywords are values.
+func TestTransactionQueryModeAcceptsKeywordNamedFunctions(t *testing.T) {
+	_, path := openTestDB(t)
+	req := TransactionRequest{Statements: []TransactionStatement{
+		{SQL: `CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT)`},
+		{SQL: `INSERT INTO people (name) VALUES ('Ada')`},
+		{SQL: `SELECT replace(name, 'A', 'E') AS name, 'delete; drop' AS text FROM people`, Mode: "query"},
+		{SQL: `UPDATE people SET name = replace(name, 'A', 'O') RETURNING name`, Mode: "query"},
+	}}
+	out, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := (*out.Results[2].Data)[0]; got["name"] != "Eda" || got["text"] != "delete; drop" {
+		t.Fatalf("query-mode replace(): %+v", got)
+	}
+	if got := (*out.Results[3].Data)[0]; got["name"] != "Oda" {
+		t.Fatalf("RETURNING replace(): %+v", got)
 	}
 }

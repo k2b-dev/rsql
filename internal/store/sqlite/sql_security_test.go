@@ -81,6 +81,7 @@ func TestSQLProtectsManagedSchemaDependencies(t *testing.T) {
 		`DROP INDEX ux_people_name`,
 		`ALTER TABLE raw_items RENAME TO renamed`,
 		`DROP TABLE raw_items`,
+		`ALTER TABLE people DROP COLUMN name`,
 	} {
 		if _, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), TransactionRequest{Statements: []TransactionStatement{{SQL: query}}}); err == nil {
 			t.Fatalf("managed schema dependency changed: %s", query)

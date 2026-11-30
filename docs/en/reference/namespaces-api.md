@@ -5,7 +5,7 @@ section: API Reference
 order: 120
 description: Provision, configure, copy, import, export, and delete databases.
 tags: [api, namespaces, control-plane]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Namespace API
@@ -142,6 +142,19 @@ curl -X POST \
   -F 'file=@contacts.csv'
 ```
 
-The multipart parser keeps up to 64 MiB in memory and may spill larger parts to
-temporary files. Database import validates the uploaded SQLite file and quota
+The `file` part streams to a temporary file next to the namespace database;
+CSV rows are read into memory before insertion. Uploads above
+`max-import-bytes` fail with `413`, `import_too_large`. The request is bounded
+by progress, not by its total duration: each read must arrive within
+`read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.
+
+An imported file must contain only a schema that rsql or bound SQL could have
+created: rsql's internal tables and structured objects as rsql writes them,
+and application tables, indexes, views, triggers, and FTS5 tables that follow
+the [SQL policy](/en/reference/sql-transactions-api). Exports from rsql meet
+this rule. Any other schema object, such as a trigger on a structured table, a
+view that reads internal data, or an unsupported virtual table, rejects the
+import with `400` (`validation_failed` or `sql_forbidden`); the namespace keeps
+its current database. The namespace configuration, including quota and
+`read_only`, always comes from rsql, never from the file.
