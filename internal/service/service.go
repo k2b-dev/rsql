@@ -499,14 +499,20 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	}
 	defer db.Close()
 
+	// The first statements load the schema. A file SQLite cannot load or
+	// check is an invalid upload, not a server failure.
+	invalid := func(step string, err error) error {
+		if sqlite.IsInvalidFileError(err) {
+			return domain.NewError(domain.ErrValidationFailed, 400, "invalid imported database: "+err.Error())
+		}
+		return fmt.Errorf("%s imported database: %w", step, err)
+	}
 	if _, err := db.Exec("PRAGMA journal_mode = DELETE"); err != nil {
-		return fmt.Errorf("prepare imported database: %w", err)
+		return invalid("prepare", err)
 	}
 	var check string
 	if err := db.QueryRow("PRAGMA quick_check").Scan(&check); err != nil {
-		// A file SQLite cannot check (for example a schema it cannot load) is
-		// an invalid upload, not a server failure.
-		return domain.NewError(domain.ErrValidationFailed, 400, "invalid imported database: "+err.Error())
+		return invalid("check", err)
 	}
 	if check != "ok" {
 		return fmt.Errorf("invalid imported database: %s", check)

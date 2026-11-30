@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/url"
 	"regexp"
 	"strings"
@@ -31,6 +32,10 @@ func OpenImportedDatabase(path string) (*sql.DB, error) {
 // defaults, checks and indexes compile under the bound-SQL policy. db must
 // come from OpenImportedDatabase after EnsureInternalSchema.
 func ValidateImportedSchema(ctx context.Context, db *sql.DB, path string) error {
+	return asImportError(validateImportedSchema(ctx, db, path))
+}
+
+func validateImportedSchema(ctx context.Context, db *sql.DB, path string) error {
 	ftsIndexes, definitions, err := checkImportedObjects(ctx, db)
 	if err != nil {
 		return err
@@ -46,6 +51,16 @@ func ValidateImportedSchema(ctx context.Context, db *sql.DB, path string) error 
 	defer conn.Close()
 	policy.importing, policy.importedFTS = true, ftsIndexes
 	return validateSQLSchema(ctx, conn, policy)
+}
+
+// asImportError reports any failure while reading the uploaded schema as an
+// invalid upload: the file decides what these queries meet.
+func asImportError(err error) error {
+	var e *domain.Error
+	if err == nil || errors.As(err, &e) {
+		return err
+	}
+	return importRejected("schema check failed: " + err.Error())
 }
 
 func importRejected(message string) error {
@@ -93,6 +108,12 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 	if err != nil {
 		return nil, nil, err
 	}
+	// rsql's own tables come first: the checks below query _meta.
+	for _, o := range objects {
+		if internal[o.name] != "" && (o.typ != "table" || strings.Join(strings.Fields(o.sql), " ") != strings.Join(strings.Fields(internal[o.name]), " ")) {
+			return nil, nil, importRejected("changed internal table " + o.name)
+		}
+	}
 	managed := make(map[string]bool)
 	rows, err := db.QueryContext(ctx, `SELECT entity_name FROM _meta WHERE entity_type = 'table_schema'`)
 	if err != nil {
@@ -120,10 +141,12 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 		return nil, nil, err
 	}
 	ftsIndexes := make(map[string][3]string)
+	var virtualTables []string
 	for _, o := range objects {
 		if kinds[o.name] != "virtual" {
 			continue
 		}
+		virtualTables = append(virtualTables, o.sql)
 		if o.typ != "table" || fts5Definition.FindStringSubmatch(strings.TrimSpace(o.sql)) == nil {
 			return nil, nil, importRejected("only FTS5 virtual tables are supported")
 		}
@@ -145,12 +168,21 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 			return nil, nil, err
 		}
 	}
+	// FTS5 owns its shadow tables, which makes them neither checked nor safe:
+	// each must be exactly what FTS5 creates for its accepted table.
+	generated, err := generatedShadowObjects(ctx, virtualTables)
+	if err != nil {
+		return nil, nil, err
+	}
+	triggersFound := make(map[string]int)
 	var tables, indexes []string
 	for _, o := range objects {
+		owner := kinds[o.table]
 		switch {
 		case internal[o.name] != "":
-			if o.typ != "table" || strings.Join(strings.Fields(o.sql), " ") != strings.Join(strings.Fields(internal[o.name]), " ") {
-				return nil, nil, importRejected("changed internal table " + o.name)
+		case kinds[o.name] == "shadow" || (owner == "shadow" || owner == "virtual") && o.name != o.table:
+			if expected, ok := generated[o.name]; !ok || expected != o.sql {
+				return nil, nil, importRejected("unexpected FTS object " + o.name)
 			}
 		case o.typ == "index" && strings.HasPrefix(o.name, "sqlite_autoindex_"):
 		case internal[o.table] != "" || strings.HasPrefix(strings.ToLower(o.table), "sqlite_") && o.typ != "table":
@@ -160,12 +192,13 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 				return nil, nil, importRejected("trigger on internal table " + o.table)
 			}
 			if reserved(o.name) || managed[strings.ToLower(o.table)] {
-				if !generatedFTSTrigger(ftsIndexes, o) {
+				index, ok := generatedFTSTrigger(ftsIndexes, o)
+				if !ok {
 					return nil, nil, importRejected("unknown trigger " + o.name)
 				}
+				triggersFound[index]++
 			}
 		case o.typ == "table" && ftsIndexes[o.name] != [3]string{}:
-		case o.typ == "table" && kinds[o.name] == "shadow":
 		case o.name == "sqlite_sequence" || o.name == "sqlite_stat1" || o.name == "sqlite_stat4":
 		case reserved(o.name):
 			return nil, nil, importRejected("unknown internal object " + o.name)
@@ -177,6 +210,10 @@ func checkImportedObjects(ctx context.Context, db *sql.DB) (map[string]bool, []s
 	}
 	verified := make(map[string]bool, len(ftsIndexes))
 	for name := range ftsIndexes {
+		// Without all three triggers the index silently stops following writes.
+		if triggersFound[name] != 3 {
+			return nil, nil, importRejected("incomplete FTS index " + name)
+		}
 		verified[name] = true
 	}
 	return verified, append(tables, indexes...), nil
@@ -220,14 +257,50 @@ func replayDefinitions(ctx context.Context, definitions []string) error {
 	return nil
 }
 
-func generatedFTSTrigger(indexes map[string][3]string, o schemaObject) bool {
+// generatedFTSTrigger reports the structured FTS index o belongs to when its
+// text is exactly one of that index's generated triggers.
+func generatedFTSTrigger(indexes map[string][3]string, o schemaObject) (string, bool) {
 	for i, suffix := range []string{"_ai", "_ad", "_au"} {
 		index, ok := strings.CutSuffix(o.name, suffix)
 		if ok && indexes[index][i] == o.sql {
-			return true
+			return index, true
 		}
 	}
-	return false
+	return "", false
+}
+
+// generatedShadowObjects creates the accepted virtual tables in an empty
+// database and returns every object FTS5 made for them, by name.
+func generatedShadowObjects(ctx context.Context, virtualTables []string) (map[string]string, error) {
+	out := make(map[string]string)
+	if len(virtualTables) == 0 {
+		return out, nil
+	}
+	db, err := sql.Open("sqlite", "file::memory:?_defensive=true&_pragma=trusted_schema(OFF)")
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for _, definition := range virtualTables {
+		if _, err := db.ExecContext(ctx, definition); err != nil {
+			return nil, importRejected("FTS5 table does not apply: " + err.Error())
+		}
+	}
+	rows, err := db.QueryContext(ctx, `SELECT s.name, coalesce(s.sql, '') FROM sqlite_schema s
+		JOIN pragma_table_list l ON l.schema = 'main' AND l.name = s.tbl_name WHERE l.type != 'virtual' OR s.name != s.tbl_name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, definition string
+		if err := rows.Scan(&name, &definition); err != nil {
+			return nil, err
+		}
+		out[name] = definition
+	}
+	return out, rows.Err()
 }
 
 func schemaObjects(ctx context.Context, db *sql.DB) ([]schemaObject, error) {

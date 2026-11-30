@@ -35,6 +35,8 @@ func importFixture(t *testing.T, svc *Service) []byte {
 		{SQL: `CREATE VIRTUAL TABLE note_search USING fts5(body, content='', contentless_delete=1)`},
 		{SQL: `CREATE TRIGGER note_insert AFTER INSERT ON note BEGIN INSERT INTO audit VALUES (NEW.id); INSERT INTO note_search (rowid, body) VALUES (NEW.id, NEW.body); END`},
 		{SQL: `CREATE VIEW note_view AS SELECT id, body FROM note`},
+		{SQL: `CREATE VIRTUAL TABLE note_plain USING fts5(body, tokenize='unicode61 remove_diacritics 2')`},
+		{SQL: `INSERT INTO note_plain (body) VALUES ('Tee')`},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +96,12 @@ func TestImportKeepsApplicationSchema(t *testing.T) {
 	out, err := svc.Transaction(context.Background(), "target", sqlite.TransactionRequest{Statements: []sqlite.TransactionStatement{
 		{SQL: `SELECT count(*) AS n FROM audit`, Mode: "query"},
 		{SQL: `SELECT count(*) AS n FROM note_search WHERE note_search MATCH 'kaffee'`, Mode: "query"},
+		{SQL: `SELECT count(*) AS n FROM note_plain WHERE note_plain MATCH 'tee'`, Mode: "query"},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if (*out.Results[0].Data)[0]["n"] != int64(1) || (*out.Results[1].Data)[0]["n"] != int64(1) {
+	if (*out.Results[0].Data)[0]["n"] != int64(1) || (*out.Results[1].Data)[0]["n"] != int64(1) || (*out.Results[2].Data)[0]["n"] != int64(1) {
 		t.Fatalf("imported triggers: %+v", out.Results)
 	}
 	rows, err := svc.ListRows("target", "people", map[string][]string{"search": {"grace"}})
@@ -143,7 +146,14 @@ func TestImportRejectsUntrustedSchema(t *testing.T) {
 		"forged FTS index":            {`CREATE VIRTUAL TABLE "_fts_meta" USING fts5(metadata_json, content='_meta', content_rowid='id')`},
 		"FTS content _meta":           {`CREATE VIRTUAL TABLE meta_search USING fts5(metadata_json, content='_meta')`},
 		"other module":                {`CREATE VIRTUAL TABLE geo USING rtree(id, a, b)`},
-		"abbreviated FTS option":      {`CREATE VIRTUAL TABLE meta_short USING fts5(metadata_json, c='_meta')`},
+		"replaced _meta columns":      {`DROP TABLE _meta`, `CREATE TABLE _meta (x)`},
+		"missing FTS trigger":         {`DROP TRIGGER _fts_people_ai`},
+		"changed shadow table": {`CREATE VIRTUAL TABLE plain_search USING fts5(body)`, `PRAGMA writable_schema=ON`,
+			`UPDATE sqlite_schema SET sql = 'CREATE TABLE ''plain_search_content''(id INTEGER PRIMARY KEY, c0, extra DEFAULT (sqlite_compileoption_get(0)))' WHERE name = 'plain_search_content'`,
+			`PRAGMA writable_schema=OFF`},
+		"index on shadow table":   {`CREATE VIRTUAL TABLE plain_search USING fts5(body)`, `CREATE INDEX plain_search_c0 ON plain_search_content (c0)`},
+		"trigger on shadow table": {`CREATE VIRTUAL TABLE plain_search USING fts5(body)`, `CREATE TRIGGER plain_shadow AFTER INSERT ON plain_search_content BEGIN SELECT 1; END`},
+		"abbreviated FTS option":  {`CREATE VIRTUAL TABLE meta_short USING fts5(metadata_json, c='_meta')`},
 		"hidden virtual table": {`CREATE VIRTUAL TABLE hidden USING fts5(metadata_json, content='_meta')`, `PRAGMA writable_schema=ON`,
 			`UPDATE sqlite_schema SET sql = 'CREATE/**/VIRTUAL TABLE hidden USING fts5(metadata_json, content=''_meta'')' WHERE name = 'hidden'`,
 			`PRAGMA writable_schema=OFF`},
