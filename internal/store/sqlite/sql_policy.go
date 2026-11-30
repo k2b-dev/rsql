@@ -73,7 +73,9 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	if p.schema && db == "temp" && a == "sqlite_temp_master" && (action == driver.AuthRead || action == driver.AuthUpdate) {
 		return driver.AuthorizerOK
 	}
-	if db != "" && db != "main" {
+	// SQLITE_ALTER_TABLE carries the database in a; for DROP COLUMN SQLite puts
+	// the column name in the database slot, so that action checks a instead.
+	if db != "" && db != "main" && action != driver.AuthAlterTable {
 		return p.deny()
 	}
 	switch action {
