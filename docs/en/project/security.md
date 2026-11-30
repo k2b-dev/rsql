@@ -5,7 +5,7 @@ section: Project
 order: 220
 description: Deploy rsql within its authentication, network, SQL, and resource boundaries.
 tags: [security, authentication, deployment]
-updated: 2026-07-26
+updated: 2026-11-30
 ---
 
 # Security
@@ -34,7 +34,9 @@ objects.
 The SQL write and transaction routes use an isolated defensive SQLite connection,
 a connection authorizer, bound values, quotas, and execution/result limits.
 They reject attachments, extension loading, internal objects, and unsafe
-connection settings. See [SQL transactions](/en/reference/sql-transactions-api).
+connection settings. Pooled namespace connections apply the same rules to
+stored trigger and view bodies, so a body never gains access that a bound
+statement lacks. See [SQL transactions](/en/reference/sql-transactions-api).
 
 These controls reduce accidental and malicious SQL access but do not replace
 gateway authorization or operating-system isolation.

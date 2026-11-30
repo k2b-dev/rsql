@@ -94,6 +94,9 @@ Database and CSV imports remain administrative operations.
   `query.batch`, which remains a sequential read-only API.
 - See `references/sql-transactions.md` before raw SQL writes: authorizer rules,
   quotas, server budgets, indexed errors, and commit-only invalidation events.
+- Use triggers on application-owned tables for rules that must hold on every
+  write path. A trigger is one entry with its `BEGIN … END` body; its body is
+  authorized like bound SQL on every connection.
 - Create FTS indexes for large user-facing search workloads.
 - Treat SSE as live notification delivery, not a durable queue.
 
