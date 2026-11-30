@@ -12,7 +12,7 @@ import (
 )
 
 type sqlPolicy struct {
-	control, checking, dml, insert, schema, denied, internalWrite, readOnly bool
+	control, checking, dml, insert, schema, alter, denied, internalWrite, readOnly bool
 	changes                                                                 map[string]bool
 	existing                                                                map[string]bool
 	managed                                                                 map[string]bool
@@ -84,7 +84,10 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthFunction:
 		allow = sqlFunctions[strings.ToLower(b)]
 	case driver.AuthRead:
-		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema)
+		// ALTER TABLE ADD COLUMN verifies existing rows of STRICT, CHECK, NOT NULL
+		// and generated-column tables with a nested quick_check of that table.
+		allow = sqlObject(a) || a == "sqlite_master" || a == "sqlite_schema" || (a == "sqlite_sequence" && p.schema) ||
+			(a == "pragma_quick_check" && p.alter)
 	case driver.AuthInsert, driver.AuthUpdate, driver.AuthDelete:
 		// SQLite itself writes its schema catalog for DDL. Defensive mode prevents
 		// explicit catalog mutation, and writable_schema cannot be enabled.
@@ -113,6 +116,7 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 	case driver.AuthAlterTable:
 		allow = a == "main" && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		if allow {
+			p.alter = true
 			p.recordSchema(b)
 		}
 	case driver.AuthReindex:
@@ -123,6 +127,8 @@ func (p *sqlPolicy) authorize(action driver.AuthorizerActionCode, a, b, db, sour
 			allow = sqlObject(b)
 		case "page_count", "page_size", "freelist_count":
 			allow = b == ""
+		case "quick_check":
+			allow = p.alter && sqlObject(b) && !p.managed[strings.ToLower(b)]
 		}
 		// Attach/detach (including VACUUM INTO), transaction control, TEMP objects,
 		// triggers, virtual tables, ANALYZE and every unknown operation fail closed.
