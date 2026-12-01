@@ -97,6 +97,12 @@ split with `Admin()` and `Database(namespace)`.
   delete/import drains wait for that close before reusing a path. Database
   import reserves only the final config/quota refresh and atomic rename, after
   uploading and validating privately while the namespace remains available.
+- Read-only SQL pools close before read-write pools. Delete/import then use a
+  read-write connection to checkpoint/truncate the old WAL, check completion,
+  and remove its sidecars before reusing the path. Incomplete checkpoints return
+  `503 database_busy` without removing or replacing the current namespace.
+- Import compares the registry creation timestamp before publication to reject
+  a deleted/recreated target. Creation timestamps retain nanosecond precision.
 - Duplicate/import staging lives in `namespaces/.staging`; startup sweeps known copy
   files there and known temporary exports without scanning tenant directories.
   Publication syncs the completed file and its destination directory.

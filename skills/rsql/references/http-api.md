@@ -71,8 +71,11 @@ Database import uploads and validates a private copy while the namespace remains
 available, then reserves the name for the final config/quota refresh and atomic
 replacement, with the same 10-second drain limit. Writes before replacement are
 superseded by the import; a name that no longer exists at replacement returns
-`404 namespace_not_found`. Busy names return `409
-conflict` with `namespace name is busy; retry shortly`; retry with bounded
+`404 namespace_not_found`. If the name was deleted and recreated during upload,
+import returns `409 conflict` and preserves the new namespace; start a new upload.
+Delete/import checkpoint the old WAL before reusing the path; an incomplete
+checkpoint returns `503 database_busy` and preserves the current namespace.
+Busy names return `409 conflict` with `namespace name is busy; retry shortly`; retry with bounded
 backoff. Lifecycle `408` messages identify deletion or import rather than a
 SQL statement. Startup removes known duplicate/import/export staging files left by
 the previous process; durable backups belong outside those directories.

@@ -1,9 +1,11 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,7 +17,166 @@ import (
 	"github.com/k2b-dev/rsql/internal/domain"
 	"github.com/k2b-dev/rsql/internal/namespace"
 	"github.com/k2b-dev/rsql/internal/store/control"
+	"github.com/k2b-dev/rsql/internal/store/sqlite"
 )
+
+func seedOldNamespaceWAL(t *testing.T, svc *Service) {
+	t.Helper()
+	if err := svc.WithNamespaceWrite("target", func(db *sql.DB) error {
+		if _, err := db.Exec("CREATE TABLE old_rows (v TEXT)"); err != nil {
+			return err
+		}
+		for i := range 200 {
+			if _, err := db.Exec("INSERT INTO old_rows VALUES (?)", fmt.Sprintf("%0500d", i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// This opens the separate SQL pool with mode=ro, alongside the writer.
+	if _, err := svc.Query("target", sqlite.QueryRequest{SQL: "SELECT count(*) FROM old_rows"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(control.PathFor(svc.dataDir, "target") + "-wal")
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("fixture did not leave committed WAL frames: %v", err)
+	}
+}
+
+func TestReplacementDiscardsOldNamespaceWAL(t *testing.T) {
+	for _, operation := range []string{"import", "delete then duplicate", "delete then create"} {
+		t.Run(operation, func(t *testing.T) {
+			svc := newTestService(t)
+			content := importFixture(t, svc)
+			seedOldNamespaceWAL(t, svc)
+			path := control.PathFor(svc.dataDir, "target")
+			if operation == "import" {
+				if err := svc.ImportNamespaceDB("target", bytes.NewReader(content)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := svc.DeleteNamespace("target"); err != nil {
+					t.Fatal(err)
+				}
+				for _, suffix := range []string{"", "-wal", "-shm"} {
+					if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("delete left namespace file %s: %v", suffix, err)
+					}
+				}
+				var err error
+				if operation == "delete then duplicate" {
+					_, err = svc.DuplicateNamespace("source", "target")
+				} else {
+					_, err = svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: defaultNamespaceConfig()})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if operation == "delete then create" {
+					if err := svc.ns.CloseHandle("target"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if info, err := os.Stat(path + "-wal"); err == nil && info.Size() != 0 {
+				t.Fatalf("old WAL survived replacement: %d bytes", info.Size())
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if err := svc.WithNamespaceRead("target", func(db *sql.DB) error {
+				var integrity string
+				if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+					return err
+				}
+				if integrity != "ok" {
+					return fmt.Errorf("replacement integrity: %s", integrity)
+				}
+				var old, imported int
+				if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='old_rows'").Scan(&old); err != nil {
+					return err
+				}
+				if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='people'").Scan(&imported); err != nil {
+					return err
+				}
+				wantImported := 1
+				if operation == "delete then create" {
+					wantImported = 0
+				}
+				if old != 0 || imported != wantImported {
+					return fmt.Errorf("old WAL contaminated replacement: old_rows=%d people=%d", old, imported)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNamespaceReplacementRequiresCompleteCheckpoint(t *testing.T) {
+	for _, operation := range []string{"import", "delete"} {
+		t.Run(operation, func(t *testing.T) {
+			svc := newTestService(t)
+			content := importFixture(t, svc)
+			seedOldNamespaceWAL(t, svc)
+			path := control.PathFor(svc.dataDir, "target")
+			// An independent read-only snapshot prevents TRUNCATE from resetting
+			// the WAL. SQLite reports busy in its result row, without an SQL error.
+			reader, err := sqlite.OpenSQLPool(path, true, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), namespace.DefaultLifecycleTimeout)
+			defer cancel()
+			tx, err := reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var count int
+			if err := tx.QueryRow("SELECT count(*) FROM old_rows").Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			replace := func() error {
+				if operation == "import" {
+					return svc.ImportNamespaceDB("target", bytes.NewReader(content))
+				}
+				return svc.DeleteNamespace("target")
+			}
+			err = replace()
+			var e *domain.Error
+			if !errors.As(err, &e) || e.Code != domain.ErrDatabaseBusy || e.HTTPStatus != 503 {
+				t.Fatalf("incomplete checkpoint must reject replacement with 503: %v", err)
+			}
+			if _, err := svc.registry.Get("target"); err != nil {
+				t.Fatalf("failed checkpoint removed registry row: %v", err)
+			}
+			if err := svc.WithNamespaceRead("target", func(db *sql.DB) error {
+				if err := db.QueryRow("SELECT count(*) FROM old_rows").Scan(&count); err != nil {
+					return err
+				}
+				if count != 200 {
+					t.Fatalf("failed checkpoint lost committed rows: %d", count)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := replace(); err != nil {
+				t.Fatalf("retry after the snapshot finishes: %v", err)
+			}
+		})
+	}
+}
 
 func pausedTargetClose(t *testing.T, svc *Service, maxRetained int) (<-chan struct{}, func()) {
 	t.Helper()
@@ -246,7 +407,7 @@ func TestImportReservesTargetThroughReplacement(t *testing.T) {
 }
 
 func TestImportRechecksNamespaceAfterUpload(t *testing.T) {
-	for _, change := range []string{"deleted", "quota reduced"} {
+	for _, change := range []string{"deleted", "recreated", "quota reduced"} {
 		t.Run(change, func(t *testing.T) {
 			svc := newTestService(t)
 			content := importFixture(t, svc)
@@ -268,9 +429,15 @@ func TestImportRechecksNamespaceAfterUpload(t *testing.T) {
 				t.Fatal("import did not start receiving its upload")
 			}
 			want := domain.ErrNamespaceNotFound
-			if change == "deleted" {
+			if change == "deleted" || change == "recreated" {
 				if err := svc.DeleteNamespace("target"); err != nil {
 					t.Fatalf("upload blocked deletion: %v", err)
+				}
+				if change == "recreated" {
+					if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: defaultNamespaceConfig()}); err != nil {
+						t.Fatal(err)
+					}
+					want = domain.ErrConflict
 				}
 			} else {
 				cfg, err := svc.GetNamespaceConfig("target")

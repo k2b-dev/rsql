@@ -397,6 +397,19 @@ func (s *Service) deleteNamespace(ctx context.Context, name string) error {
 		return err
 	}
 	defer release()
+	if _, err := os.Stat(rec.DBPath); err == nil {
+		db, err := sqlite.OpenSQLPool(rec.DBPath, false, 1)
+		if err != nil {
+			return mapErr(err)
+		}
+		if err := checkpointAndCloseNamespace(db, rec.DBPath); err != nil {
+			return mapErr(err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return domain.WrapError(domain.ErrInternal, 500, "failed to stat namespace database", err)
+	} else if err := removeNamespaceSidecars(rec.DBPath); err != nil {
+		return domain.WrapError(domain.ErrInternal, 500, "failed to remove namespace sidecars", err)
+	}
 	if err := os.Remove(rec.DBPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to remove namespace database", err)
 	}
@@ -533,6 +546,7 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 		}
 		return domain.WrapError(domain.ErrInternal, 500, "failed to read namespace", err)
 	}
+	createdAt := rec.CreatedAt
 	cfg, err := s.GetNamespaceConfig(name)
 	if err != nil {
 		return err
@@ -579,6 +593,9 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 			return domain.NewError(domain.ErrNamespaceNotFound, 404, fmt.Sprintf("Namespace '%s' does not exist", name))
 		}
 		return domain.WrapError(domain.ErrInternal, 500, "failed to read namespace", err)
+	}
+	if rec.CreatedAt != createdAt {
+		return domain.NewError(domain.ErrConflict, 409, "namespace was recreated during import; retry the upload")
 	}
 	if err := s.beforeNamespaceOpen(name, rec.DBPath); err != nil {
 		return err
@@ -639,13 +656,16 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 // prepareImportReplacement runs with the namespace reserved and its pools
 // closed. Refreshing configuration here preserves updates made during upload.
 func prepareImportReplacement(currentPath, stagedPath string) error {
-	current, err := sqlite.OpenSQLPool(currentPath, true, 1)
+	current, err := sqlite.OpenSQLPool(currentPath, false, 1)
 	if err != nil {
 		return err
 	}
 	cfg := defaultNamespaceConfig()
 	_, err = sqlite.GetMeta(current, "namespace_config", "self", &cfg)
-	if err := errors.Join(err, current.Close()); err != nil {
+	if err != nil {
+		return errors.Join(err, current.Close())
+	}
+	if err := checkpointAndCloseNamespace(current, currentPath); err != nil {
 		return err
 	}
 	db, err := sqlite.OpenImportedDatabase(stagedPath)

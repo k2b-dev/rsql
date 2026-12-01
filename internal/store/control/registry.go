@@ -101,12 +101,12 @@ func (r *Registry) Create(name, dbPath string) error {
 			return ErrAlreadyExists
 		}
 		if _, err := tx.Exec(`UPDATE namespaces SET db_path=?, created_at=?, deleted_at=NULL WHERE name=?`,
-			dbPath, time.Now().UTC().Format(time.RFC3339), name); err != nil {
+			dbPath, time.Now().UTC().Format(time.RFC3339Nano), name); err != nil {
 			return fmt.Errorf("restore namespace record: %w", err)
 		}
 	case sql.ErrNoRows:
 		if _, err := tx.Exec(`INSERT INTO namespaces (name, db_path, created_at, deleted_at) VALUES (?, ?, ?, NULL)`,
-			name, dbPath, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			name, dbPath, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return fmt.Errorf("insert namespace record: %w", err)
 		}
 	default:

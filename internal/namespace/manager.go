@@ -696,13 +696,9 @@ func (h *handle) lastUsedAt() time.Time {
 
 func (h *handle) closePools() error {
 	var errs []error
-	if h.readDB != nil {
-		errs = append(errs, h.readDB.Close())
-	}
-	if h.writeDB != nil {
-		errs = append(errs, h.writeDB.Close())
-	}
-	for _, db := range h.sqlDB {
+	// A mode=ro connection cannot checkpoint on close. Close it before the
+	// read-write pools so the last connection can drain and remove the WAL.
+	for _, db := range []*sql.DB{h.sqlDB[1], h.readDB, h.sqlDB[0], h.writeDB} {
 		if db != nil {
 			errs = append(errs, db.Close())
 		}

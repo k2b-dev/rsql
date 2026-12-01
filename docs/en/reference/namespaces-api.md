@@ -67,6 +67,7 @@ to request the next page:
 The endpoint reads registry and latest telemetry metadata only for the selected
 page. It does not open tenant databases. Records may include creation time,
 last activity, and a compact storage snapshot.
+Creation timestamps use RFC 3339 and may include fractional seconds.
 
 ## Update configuration
 
@@ -174,6 +175,12 @@ replaces the file and syncs its directory. A drain timeout returns `408 sql_time
 and leaves the current file and registry entry intact. Writes made before the
 replacement are superseded by the imported database. If the namespace no longer
 exists when replacement starts, import returns `404 namespace_not_found`.
+If the name was deleted and recreated during upload, import returns `409 conflict`
+and preserves the new namespace; start a new upload to replace it.
+
+Delete and database import checkpoint the old WAL before removing or replacing
+the file. If the checkpoint cannot finish, they return `503 database_busy` and
+preserve the current namespace for a retry.
 
 An imported file must contain only a schema that rsql or bound SQL could have
 created: rsql's internal tables and structured objects as rsql writes them,
