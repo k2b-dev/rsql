@@ -1,6 +1,6 @@
 {
   "name": "@k2b/rsql",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Type-safe fetch client for rsql",
   "type": "module",
   "license": "MIT",
