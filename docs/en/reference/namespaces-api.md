@@ -5,7 +5,7 @@ section: API Reference
 order: 120
 description: Provision, configure, copy, import, export, and delete databases.
 tags: [api, namespaces, control-plane]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Namespace API
@@ -67,6 +67,7 @@ to request the next page:
 The endpoint reads registry and latest telemetry metadata only for the selected
 page. It does not open tenant databases. Records may include creation time,
 last activity, and a compact storage snapshot.
+Creation timestamps use RFC 3339 and may include fractional seconds.
 
 ## Update configuration
 
@@ -106,7 +107,21 @@ Content-Type: application/json
 {"name":"tenant_01_copy"}
 ```
 
-Duplicate returns `201`. Delete returns `204`:
+Duplicate returns `201` after the complete copy is available. The target name
+is reserved while the copy runs. Concurrent requests addressing that name
+return `409` (`conflict`) immediately; requests before the reservation may
+return `404` (`namespace_not_found`). Retry after the duplicate finishes.
+An existing target also returns `409` and is preserved.
+
+A failed copy removes its reservation and temporary output, so the target can
+be retried. Requests for other namespaces continue normally.
+
+Delete returns `204`. It also reserves the name until removal finishes, so
+concurrent requests cannot reopen the database being removed. New requests
+return `409` during deletion and `404` after it completes. Active database
+operations have up to 10 seconds (the default namespace query timeout) to
+finish; otherwise deletion returns `408` (`sql_timeout`) and preserves the
+namespace for a retry.
 
 ```http
 DELETE /v1/namespaces/tenant_01_copy
@@ -120,6 +135,9 @@ GET /v1/namespaces/tenant_01/export
 
 The response is an `application/octet-stream` attachment named
 `tenant_01.db`. Consume it as a stream.
+
+Startup removes leftover internal duplicate, import, and export staging files
+from a previous process. Store backups outside rsql's internal staging directories.
 
 ## Import
 
@@ -142,12 +160,28 @@ curl -X POST \
   -F 'file=@contacts.csv'
 ```
 
-The `file` part streams to a temporary file next to the namespace database;
-CSV rows are read into memory before insertion. Uploads above
+Database uploads stream to unique private staging files on the same filesystem
+as the namespace database; CSV rows are read into memory before insertion. Uploads above
 `max-import-bytes` fail with `413`, `import_too_large`. The request is bounded
 by progress, not by its total duration: each read must arrive within
 `read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.
+
+Database import uploads and validates a private copy while the namespace stays
+available. Before replacement, it reserves the name, waits up to 10 seconds for
+active operations and pool closes, and refreshes the current configuration and
+quota. Requests during this final phase return `409 conflict`. It atomically
+replaces the file and syncs its directory. A drain timeout returns `408 sql_timeout`
+and leaves the current file and registry entry intact. Writes made before the
+replacement are superseded by the imported database. If the namespace no longer
+exists when replacement starts, import returns `404 namespace_not_found`.
+If the name was deleted and recreated during upload, import returns `409 conflict`
+and preserves the new namespace; start a new upload to replace it.
+
+Delete and database import checkpoint the old WAL before removing or replacing
+the file. If the checkpoint cannot finish, they return `503 database_busy` and
+preserve the current namespace for a retry.
+Corrupt or non-SQLite files remain deletable even when they cannot be checkpointed.
 
 An imported file must contain only a schema that rsql or bound SQL could have
 created: rsql's internal tables and structured objects as rsql writes them,

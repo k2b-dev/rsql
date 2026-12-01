@@ -5,7 +5,7 @@ section: API Reference
 order: 165
 description: Handle rsql authentication, request IDs, preferences, status codes, and stable error values.
 tags: [api, errors, headers]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Errors and Headers
@@ -48,11 +48,11 @@ Stable error codes include:
 | `namespace_not_found` | `404` | Namespace does not exist |
 | `table_not_found` | `404` | Table or view does not exist |
 | `read_only` | `405` | Mutation attempted against a read-only target |
-| `conflict` | `409` | Name or unique-value conflict |
+| `conflict` | `409` | Name/unique-value conflict, or a temporarily busy namespace name |
 | `validation_failed` | `400` | Row does not satisfy schema validation |
 | `sql_not_read_only` | `400` | Query is outside the accepted read-only subset |
 | `sql_forbidden` | `400` | SQL operation is outside the allowed namespace subset |
-| `sql_timeout` | `408` | SQL statement/request exceeded its deadline or was canceled |
+| `sql_timeout` | `408` | SQL or namespace lifecycle operation exceeded its deadline or was canceled |
 | `sql_limit_exceeded` | `413` | SQL request, parameter, result, or compilation budget exceeded |
 | `quota_exceeded` | `507` | Namespace page quota would be exceeded |
 | `import_too_large` | `413` | Import upload exceeds `max-import-bytes` |
@@ -61,6 +61,13 @@ Stable error codes include:
 
 SQL exec/transaction errors may include a zero-based `statement_index`.
 See [SQL transactions](/en/reference/sql-transactions-api).
+
+A lifecycle reservation returns `409 conflict` with the message
+`namespace name is busy; retry shortly`. Retry that request with bounded
+backoff after the lifecycle operation finishes. A constraint conflict requires
+correcting the data instead. Delete/import drain timeouts use messages starting
+with `namespace deletion timed out` or `namespace import timed out`; they
+preserve the current namespace for a retry.
 
 Use the machine-readable `error` value in application logic. The human-readable
 `message` may become more specific over time.

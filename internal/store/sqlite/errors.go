@@ -40,6 +40,17 @@ func IsBusyError(err error) bool {
 	return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_LOCKED
 }
 
+// IsCorruptError reports a corrupt SQLite file or a file that is not a database.
+// Deletion may discard such files, but must still reject I/O and busy errors.
+func IsCorruptError(err error) bool {
+	var sqliteErr *sqlitedriver.Error
+	if !errors.As(err, &sqliteErr) {
+		return false
+	}
+	code := sqliteErr.Code() & 0xff
+	return code == sqlite3.SQLITE_CORRUPT || code == sqlite3.SQLITE_NOTADB
+}
+
 // IsInvalidFileError reports SQLite errors caused by the database file's own
 // content (a schema it cannot load, corruption, not a database), as opposed to
 // I/O or resource failures on the server.

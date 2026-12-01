@@ -55,6 +55,32 @@ Create body:
 DB and CSV imports use multipart field `file`. CSV import also requires
 `?table=<table>`.
 
+Duplicate reserves the target name until the complete copy is available.
+Requests addressing that name during the copy return `409` (`conflict`)
+without waiting; before the reservation they may return `404`
+(`namespace_not_found`). Retry after the duplicate finishes. An existing target
+is preserved and returns `409`. A failed copy releases the name and removes
+its temporary output. Other namespaces remain available.
+
+Delete also reserves the name until removal finishes. New requests return
+`409` while deletion runs and `404` afterward. If active operations do not
+finish within 10 seconds (the default namespace query timeout), deletion
+returns `408` (`sql_timeout`) and preserves the namespace for a retry.
+
+Database import uploads and validates a private copy while the namespace remains
+available, then reserves the name for the final config/quota refresh and atomic
+replacement, with the same 10-second drain limit. Writes before replacement are
+superseded by the import; a name that no longer exists at replacement returns
+`404 namespace_not_found`. If the name was deleted and recreated during upload,
+import returns `409 conflict` and preserves the new namespace; start a new upload.
+Delete/import checkpoint the old WAL before reusing the path; an incomplete
+checkpoint returns `503 database_busy` and preserves the current namespace.
+Corrupt or non-SQLite files remain deletable.
+Busy names return `409 conflict` with `namespace name is busy; retry shortly`; retry with bounded
+backoff. Lifecycle `408` messages identify deletion or import rather than a
+SQL statement. Startup removes known duplicate/import/export staging files left by
+the previous process; durable backups belong outside those directories.
+
 ## Schema and indexes
 
 | Method | Path | Success |

@@ -87,6 +87,27 @@ split with `Admin()` and `Database(namespace)`.
 - Startup does not enumerate namespace registry rows or tenant files.
 - Data-plane requests derive the path without querying `control.db`; lifecycle
   operations continue to use registry metadata.
+- Duplicate reserves the target in the namespace manager, rejects concurrent
+  requests with `409 conflict`, and copies to a private file before atomically
+  publishing it. Failed copies remove their temporary output and registry entry.
+- Delete keeps the name reserved while draining the handle and removing the
+  file and registry entry. Its drain uses the 10-second default query timeout,
+  so a stale lazy-open handle cannot survive into a replacement copy.
+- Detached closes remain tracked until pool shutdown finishes. Lazy opens and
+  delete/import drains wait for that close before reusing a path. Database
+  import reserves only the final config/quota refresh and atomic rename, after
+  uploading and validating privately while the namespace remains available.
+- Read-only SQL pools close before read-write pools. Delete/import then use a
+  read-write connection to checkpoint/truncate the old WAL, check completion,
+  and remove its sidecars before reusing the path. Incomplete checkpoints return
+  `503 database_busy` without removing or replacing the current namespace.
+  Deletion can still discard corrupt/non-SQLite files. Duplicate clears legacy
+  orphaned WAL/SHM before publication but preserves unexpected existing files.
+- Import compares the registry creation timestamp before publication to reject
+  a deleted/recreated target. Creation timestamps retain nanosecond precision.
+- Duplicate/import staging lives in `namespaces/.staging`; startup sweeps known copy
+  files there and known temporary exports without scanning tenant directories.
+  Publication syncs the completed file and its destination directory.
 
 ## Shutdown
 
