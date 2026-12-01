@@ -101,6 +101,8 @@ split with `Admin()` and `Database(namespace)`.
   read-write connection to checkpoint/truncate the old WAL, check completion,
   and remove its sidecars before reusing the path. Incomplete checkpoints return
   `503 database_busy` without removing or replacing the current namespace.
+  Deletion can still discard corrupt/non-SQLite files. Duplicate clears legacy
+  orphaned WAL/SHM before publication but preserves unexpected existing files.
 - Import compares the registry creation timestamp before publication to reject
   a deleted/recreated target. Creation timestamps retain nanosecond precision.
 - Duplicate/import staging lives in `namespaces/.staging`; startup sweeps known copy

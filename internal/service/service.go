@@ -399,15 +399,18 @@ func (s *Service) deleteNamespace(ctx context.Context, name string) error {
 	defer release()
 	if _, err := os.Stat(rec.DBPath); err == nil {
 		db, err := sqlite.OpenSQLPool(rec.DBPath, false, 1)
-		if err != nil {
-			return mapErr(err)
+		if err == nil {
+			err = checkpointAndCloseNamespace(db, rec.DBPath)
 		}
-		if err := checkpointAndCloseNamespace(db, rec.DBPath); err != nil {
+		// A corrupt file must remain deletable. All other checkpoint failures,
+		// including a busy snapshot or I/O error, preserve the current files.
+		if err != nil && !sqlite.IsCorruptError(err) {
 			return mapErr(err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to stat namespace database", err)
-	} else if err := removeNamespaceSidecars(rec.DBPath); err != nil {
+	}
+	if err := removeNamespaceSidecars(rec.DBPath); err != nil {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to remove namespace sidecars", err)
 	}
 	if err := os.Remove(rec.DBPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -482,6 +485,16 @@ func (s *Service) DuplicateNamespace(source, target string) (map[string]any, err
 	}
 	if err := syncPath(f.Name()); err != nil {
 		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to sync duplicate namespace", err)
+	}
+	// An older deletion may have left WAL/SHM at this unused name. Never
+	// discard sidecars belonging to an unexpected database file, though.
+	if _, err := os.Lstat(targetPath); err == nil {
+		return nil, domain.NewError(domain.ErrConflict, 409, "target namespace database file already exists")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to stat target namespace database", err)
+	}
+	if err := removeNamespaceSidecars(targetPath); err != nil {
+		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to remove target namespace sidecars", err)
 	}
 	if err := os.Link(f.Name(), targetPath); err != nil {
 		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to publish duplicate namespace", err)
@@ -666,6 +679,9 @@ func prepareImportReplacement(currentPath, stagedPath string) error {
 		return errors.Join(err, current.Close())
 	}
 	if err := checkpointAndCloseNamespace(current, currentPath); err != nil {
+		return err
+	}
+	if err := removeNamespaceSidecars(currentPath); err != nil {
 		return err
 	}
 	db, err := sqlite.OpenImportedDatabase(stagedPath)

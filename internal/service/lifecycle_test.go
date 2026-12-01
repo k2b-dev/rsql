@@ -45,6 +45,149 @@ func seedOldNamespaceWAL(t *testing.T, svc *Service) {
 	}
 }
 
+func TestDeleteCorruptNamespace(t *testing.T) {
+	for _, kind := range []string{"not a database", "corrupt page"} {
+		t.Run(kind, func(t *testing.T) {
+			svc := newTestService(t)
+			if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: defaultNamespaceConfig()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ns.CloseHandle("target"); err != nil {
+				t.Fatal(err)
+			}
+			path := control.PathFor(svc.dataDir, "target")
+			content := []byte("not a sqlite database")
+			if kind == "corrupt page" {
+				var err error
+				content, err = os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				content[100] = 0xff // Invalid page-one b-tree type, with a valid file header.
+			}
+			if err := os.WriteFile(path, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if err := os.WriteFile(path+suffix, []byte("leftover"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := svc.DeleteNamespace("target"); err != nil {
+				t.Fatalf("corruption must not make a namespace undeletable: %v", err)
+			}
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				if _, err := os.Stat(path + suffix); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("delete left namespace file %s: %v", suffix, err)
+				}
+			}
+			if _, err := svc.registry.Get("target"); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("delete retained registry entry: %v", err)
+			}
+		})
+	}
+}
+
+func TestProvisioningDiscardsLegacySidecars(t *testing.T) {
+	for _, operation := range []string{"duplicate", "create"} {
+		t.Run(operation, func(t *testing.T) {
+			svc := newTestService(t)
+			importFixture(t, svc)
+			seedOldNamespaceWAL(t, svc)
+			path := control.PathFor(svc.dataDir, "target")
+			legacy := make(map[string][]byte)
+			for _, suffix := range []string{"-wal", "-shm"} {
+				data, err := os.ReadFile(path + suffix)
+				if err != nil {
+					t.Fatal(err)
+				}
+				legacy[suffix] = data
+			}
+			if err := svc.DeleteNamespace("target"); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate an older server that unlinked the database but left its
+			// committed WAL and shared-memory index next to the reusable path.
+			for suffix, data := range legacy {
+				if err := os.WriteFile(path+suffix, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			if operation == "duplicate" {
+				_, err = svc.DuplicateNamespace("source", "target")
+			} else {
+				_, err = svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: defaultNamespaceConfig()})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.WithNamespaceRead("target", func(db *sql.DB) error {
+				var integrity string
+				if err := db.QueryRow("PRAGMA integrity_check").Scan(&integrity); err != nil {
+					return err
+				}
+				if integrity != "ok" {
+					return fmt.Errorf("legacy WAL corrupted new namespace: %s", integrity)
+				}
+				var old, copied int
+				if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='old_rows'").Scan(&old); err != nil {
+					return err
+				}
+				if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='people'").Scan(&copied); err != nil {
+					return err
+				}
+				wantCopied := 0
+				if operation == "duplicate" {
+					wantCopied = 1
+				}
+				if old != 0 || copied != wantCopied {
+					return fmt.Errorf("legacy WAL changed new schema: old_rows=%d people=%d", old, copied)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDuplicatePreservesUnexpectedTargetFiles(t *testing.T) {
+	svc := newTestService(t)
+	importFixture(t, svc)
+	seedOldNamespaceWAL(t, svc)
+	path := control.PathFor(svc.dataDir, "target")
+	files := make(map[string][]byte)
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		data, err := os.ReadFile(path + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[suffix] = data
+	}
+	if err := svc.DeleteNamespace("target"); err != nil {
+		t.Fatal(err)
+	}
+	// An unregistered database must retain both its file and committed WAL,
+	// even though the registry permits reusing its name.
+	for suffix, data := range files {
+		if err := os.WriteFile(path+suffix, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := svc.DuplicateNamespace("source", "target")
+	assertDomainCode(t, err, domain.ErrConflict)
+	for suffix, want := range files {
+		got, err := os.ReadFile(path + suffix)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("duplicate changed unexpected target file %s: %v", suffix, err)
+		}
+	}
+	if _, err := svc.registry.Get("target"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("failed duplicate left a registry entry: %v", err)
+	}
+}
+
 func TestReplacementDiscardsOldNamespaceWAL(t *testing.T) {
 	for _, operation := range []string{"import", "delete then duplicate", "delete then create"} {
 		t.Run(operation, func(t *testing.T) {

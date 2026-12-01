@@ -181,6 +181,7 @@ and preserves the new namespace; start a new upload to replace it.
 Delete and database import checkpoint the old WAL before removing or replacing
 the file. If the checkpoint cannot finish, they return `503 database_busy` and
 preserve the current namespace for a retry.
+Corrupt or non-SQLite files remain deletable even when they cannot be checkpointed.
 
 An imported file must contain only a schema that rsql or bound SQL could have
 created: rsql's internal tables and structured objects as rsql writes them,

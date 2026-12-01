@@ -75,6 +75,7 @@ superseded by the import; a name that no longer exists at replacement returns
 import returns `409 conflict` and preserves the new namespace; start a new upload.
 Delete/import checkpoint the old WAL before reusing the path; an incomplete
 checkpoint returns `503 database_busy` and preserves the current namespace.
+Corrupt or non-SQLite files remain deletable.
 Busy names return `409 conflict` with `namespace name is busy; retry shortly`; retry with bounded
 backoff. Lifecycle `408` messages identify deletion or import rather than a
 SQL statement. Startup removes known duplicate/import/export staging files left by

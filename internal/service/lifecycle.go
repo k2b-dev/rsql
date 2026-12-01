@@ -32,7 +32,7 @@ func checkpointAndCloseNamespace(db *sql.DB, path string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return removeNamespaceSidecars(path)
+	return nil
 }
 
 func removeNamespaceSidecars(path string) error {
