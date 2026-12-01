@@ -149,6 +149,10 @@ func TestStartupCleansOnlyKnownStagingFiles(t *testing.T) {
 	removed := []string{
 		filepath.Join(staging, "duplicate-123.db"),
 		filepath.Join(staging, "duplicate-123.db-journal"),
+		filepath.Join(staging, "import-123.db"),
+		filepath.Join(staging, "import-123.db-journal"),
+		filepath.Join(staging, "import-123.db-wal"),
+		filepath.Join(staging, "import-123.db-shm"),
 		filepath.Join(exports, "export-456.db"),
 		filepath.Join(exports, "export-456.db-wal"),
 		filepath.Join(exports, "export-456.db-shm"),

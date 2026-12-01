@@ -135,8 +135,8 @@ GET /v1/namespaces/tenant_01/export
 The response is an `application/octet-stream` attachment named
 `tenant_01.db`. Consume it as a stream.
 
-Startup removes leftover internal duplicate and export staging files from a
-previous process. Store backups outside rsql's internal staging directories.
+Startup removes leftover internal duplicate, import, and export staging files
+from a previous process. Store backups outside rsql's internal staging directories.
 
 ## Import
 
@@ -159,17 +159,21 @@ curl -X POST \
   -F 'file=@contacts.csv'
 ```
 
-The `file` part streams to a temporary file next to the namespace database;
-CSV rows are read into memory before insertion. Uploads above
+Database uploads stream to unique private staging files on the same filesystem
+as the namespace database; CSV rows are read into memory before insertion. Uploads above
 `max-import-bytes` fail with `413`, `import_too_large`. The request is bounded
 by progress, not by its total duration: each read must arrive within
 `read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.
 
-Database import reserves the name while receiving, validating, and replacing
-the file. Concurrent requests return `409 conflict`. It waits up to 10 seconds
-for active operations and pool closes before starting; a drain timeout returns
-`408 sql_timeout` and leaves the current file and registry entry intact.
+Database import uploads and validates a private copy while the namespace stays
+available. Before replacement, it reserves the name, waits up to 10 seconds for
+active operations and pool closes, and refreshes the current configuration and
+quota. Requests during this final phase return `409 conflict`. It atomically
+replaces the file and syncs its directory. A drain timeout returns `408 sql_timeout`
+and leaves the current file and registry entry intact. Writes made before the
+replacement are superseded by the imported database. If the namespace no longer
+exists when replacement starts, import returns `404 namespace_not_found`.
 
 An imported file must contain only a schema that rsql or bound SQL could have
 created: rsql's internal tables and structured objects as rsql writes them,

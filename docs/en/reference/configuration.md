@@ -5,7 +5,7 @@ section: Operations
 order: 170
 description: Configure rsql through Cobra flags, environment variables, and dotenv files.
 tags: [configuration, cobra, viper]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Configuration
@@ -54,8 +54,8 @@ longer is disconnected.
 
 `max-import-bytes` bounds one uploaded database or CSV file; a larger upload
 fails with `413`, `import_too_large`. Set `0` to remove the bound. A namespace
-`max_db_size` also limits database imports. Database uploads stream to a
-temporary file next to the namespace database.
+`max_db_size` also limits database imports. Database uploads stream to unique
+private staging files on the same filesystem as the namespace database.
 
 `namespace-read-connections` limits concurrent reads inside each open
 namespace. Keep the default of `1` for large multi-tenant fleets. Increase it

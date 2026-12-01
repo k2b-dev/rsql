@@ -36,6 +36,7 @@ func syncPath(path string) error {
 func cleanupStaging(dataDir string) error {
 	for _, target := range []struct{ dir, prefix string }{
 		{filepath.Join(dataDir, "namespaces", ".staging"), "duplicate-"},
+		{filepath.Join(dataDir, "namespaces", ".staging"), "import-"},
 		{filepath.Join(dataDir, "exports"), "export-"},
 	} {
 		dir, err := os.Open(target.dir)

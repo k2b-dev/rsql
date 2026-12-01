@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -147,20 +148,8 @@ func TestImportReservesTargetThroughReplacement(t *testing.T) {
 		defer reader.Close()
 		done <- svc.ImportNamespaceDB("target", reader)
 	}()
-	select {
-	case <-closing:
-	case <-time.After(namespace.DefaultLifecycleTimeout):
-		t.Fatal("import did not close target")
-	}
-	err := svc.WithNamespaceWrite("target", func(db *sql.DB) error {
-		_, err := db.Exec("CREATE TABLE lost_write (value TEXT)")
-		return err
-	})
-	assertDomainCode(t, err, domain.ErrConflict)
-	resume()
-	// Sending only the first byte leaves import waiting for the rest of the
-	// upload after the old pools have fully closed, before either rename.
-	// A mere close barrier cannot protect this window; the reservation must.
+	// Pause the upload after its first byte. Requests and configuration updates
+	// must keep working until the completed file is ready for replacement.
 	uploaded := make(chan error, 1)
 	go func() { _, err := writer.Write(content[:1]); uploaded <- err }()
 	select {
@@ -168,18 +157,48 @@ func TestImportReservesTargetThroughReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	case <-closing:
+		t.Fatal("import reserved the namespace before receiving the upload")
 	case <-time.After(namespace.DefaultLifecycleTimeout):
 		t.Fatal("import did not start receiving its upload")
 	}
-	err = svc.WithNamespaceWrite("target", func(db *sql.DB) error {
-		_, err := db.Exec("CREATE TABLE lost_write_after_close (value TEXT)")
+	if err := svc.WithNamespaceWrite("target", func(db *sql.DB) error {
+		_, err := db.Exec("CREATE TABLE during_upload (value TEXT)")
 		return err
-	})
-	assertDomainCode(t, err, domain.ErrConflict)
+	}); err != nil {
+		t.Fatalf("upload blocked an ordinary request: %v", err)
+	}
+	cfg, err := svc.GetNamespaceConfig("target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.QueryTimeout = 4321
+	cfg.MaxDBSize = 4 << 20
+	if _, err := svc.UpdateNamespaceConfig("target", cfg); err != nil {
+		t.Fatalf("upload blocked a config update: %v", err)
+	}
+	files, err := filepath.Glob(filepath.Join(svc.dataDir, "namespaces", ".staging", "import-*.db"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("upload must use private import staging: %v, %v", files, err)
+	}
 	go func() {
 		_, err := writer.Write(content[1:])
 		uploaded <- errors.Join(err, writer.Close())
 	}()
+	select {
+	case <-closing:
+	case <-time.After(namespace.DefaultLifecycleTimeout):
+		t.Fatal("import did not close target for replacement")
+	}
+	err = svc.WithNamespaceWrite("target", func(db *sql.DB) error {
+		_, err := db.Exec("CREATE TABLE lost_write (value TEXT)")
+		return err
+	})
+	assertDomainCode(t, err, domain.ErrConflict)
+	if _, err := os.Stat(control.PathFor(svc.dataDir, "target")); err != nil {
+		t.Fatalf("replacement removed the old path before publication: %v", err)
+	}
+	resume()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -195,6 +214,16 @@ func TestImportReservesTargetThroughReplacement(t *testing.T) {
 		}
 	case <-time.After(namespace.DefaultLifecycleTimeout):
 		t.Fatal("import upload did not finish")
+	}
+	current, err := svc.GetNamespaceConfig("target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.QueryTimeout != cfg.QueryTimeout || current.MaxDBSize != cfg.MaxDBSize {
+		t.Fatalf("import overwrote a config update made during upload: %+v", current)
+	}
+	if _, err := os.Stat(files[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completed import left its staging file: %v", err)
 	}
 	if _, err := svc.InsertRows("target", "people", []map[string]any{{"name": "persisted"}}, "", nil); err != nil {
 		t.Fatal(err)
@@ -213,5 +242,87 @@ func TestImportReservesTargetThroughReplacement(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestImportRechecksNamespaceAfterUpload(t *testing.T) {
+	for _, change := range []string{"deleted", "quota reduced"} {
+		t.Run(change, func(t *testing.T) {
+			svc := newTestService(t)
+			content := importFixture(t, svc)
+			reader, writer := io.Pipe()
+			t.Cleanup(func() { _ = reader.Close(); _ = writer.Close() })
+			done := make(chan error, 1)
+			go func() {
+				defer reader.Close()
+				done <- svc.ImportNamespaceDB("target", reader)
+			}()
+			uploaded := make(chan error, 1)
+			go func() { _, err := writer.Write(content[:1]); uploaded <- err }()
+			select {
+			case err := <-uploaded:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(namespace.DefaultLifecycleTimeout):
+				t.Fatal("import did not start receiving its upload")
+			}
+			want := domain.ErrNamespaceNotFound
+			if change == "deleted" {
+				if err := svc.DeleteNamespace("target"); err != nil {
+					t.Fatalf("upload blocked deletion: %v", err)
+				}
+			} else {
+				cfg, err := svc.GetNamespaceConfig("target")
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The empty target fits, but the imported fixture needs at least
+				// one more SQLite page than this new quota permits.
+				cfg.MaxDBSize = int64(len(content)) - 4096
+				if _, err := svc.UpdateNamespaceConfig("target", cfg); err != nil {
+					t.Fatal(err)
+				}
+				want = domain.ErrQuotaExceeded
+			}
+			go func() {
+				_, err := writer.Write(content[1:])
+				uploaded <- errors.Join(err, writer.Close())
+			}()
+			select {
+			case err := <-done:
+				assertDomainCode(t, err, want)
+			case <-time.After(namespace.DefaultLifecycleTimeout):
+				t.Fatal("import did not finish")
+			}
+			select {
+			case err := <-uploaded:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(namespace.DefaultLifecycleTimeout):
+				t.Fatal("upload did not finish")
+			}
+			path := control.PathFor(svc.dataDir, "target")
+			if change == "deleted" {
+				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("import resurrected deleted namespace file: %v", err)
+				}
+				if _, err := svc.registry.Get("target"); !errors.Is(err, sql.ErrNoRows) {
+					t.Fatalf("import resurrected deleted registry row: %v", err)
+				}
+			} else if err := svc.WithNamespaceRead("target", func(db *sql.DB) error {
+				var count int
+				if err := db.QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='people'").Scan(&count); err != nil {
+					return err
+				}
+				if count != 0 {
+					t.Fatal("over-quota import replaced the current file")
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

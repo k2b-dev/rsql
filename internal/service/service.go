@@ -537,23 +537,16 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 	if err != nil {
 		return err
 	}
-	release, err := s.reserveNamespace(context.Background(), name, "import")
-	if err != nil {
-		return err
+	staging := filepath.Join(s.dataDir, "namespaces", ".staging")
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return domain.WrapError(domain.ErrInternal, 500, "failed to create import staging directory", err)
 	}
-	defer release()
-
-	tmp := rec.DBPath + ".import.tmp"
-	backup := rec.DBPath + ".import.backup"
-	_ = os.Remove(tmp)
-	_ = os.Remove(backup)
-	defer os.Remove(tmp)
-	defer os.Remove(backup)
-
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(staging, "import-*.db")
 	if err != nil {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to create import temp file", err)
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
 	reader := src
 	if cfg.MaxDBSize > 0 {
 		reader = io.LimitReader(src, cfg.MaxDBSize+1)
@@ -573,14 +566,35 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 		return mapErr(err)
 	}
 
-	if err := os.Rename(rec.DBPath, backup); err != nil {
-		return domain.WrapError(domain.ErrInternal, 500, "failed to preserve current namespace database", err)
+	// Upload and validation leave the namespace available. Only the final
+	// configuration refresh and atomic replacement require exclusive ownership.
+	release, err := s.reserveNamespace(context.Background(), name, "import")
+	if err != nil {
+		return err
+	}
+	defer release()
+	rec, err = s.registry.Get(name)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return domain.NewError(domain.ErrNamespaceNotFound, 404, fmt.Sprintf("Namespace '%s' does not exist", name))
+		}
+		return domain.WrapError(domain.ErrInternal, 500, "failed to read namespace", err)
+	}
+	if err := s.beforeNamespaceOpen(name, rec.DBPath); err != nil {
+		return err
+	}
+	if err := prepareImportReplacement(rec.DBPath, tmp); err != nil {
+		return mapErr(err)
+	}
+	if err := syncPath(tmp); err != nil {
+		return domain.WrapError(domain.ErrInternal, 500, "failed to sync imported namespace", err)
 	}
 	if err := os.Rename(tmp, rec.DBPath); err != nil {
-		_ = os.Rename(backup, rec.DBPath)
 		return domain.WrapError(domain.ErrInternal, 500, "failed to replace namespace database", err)
 	}
-	_ = os.Remove(backup)
+	if err := syncPath(filepath.Dir(rec.DBPath)); err != nil {
+		return domain.WrapError(domain.ErrInternal, 500, "failed to sync imported namespace directory", err)
+	}
 	return nil
 }
 
@@ -619,6 +633,30 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
 		return err
 	}
+	return configureImportDatabase(db, path, cfg)
+}
+
+// prepareImportReplacement runs with the namespace reserved and its pools
+// closed. Refreshing configuration here preserves updates made during upload.
+func prepareImportReplacement(currentPath, stagedPath string) error {
+	current, err := sqlite.OpenSQLPool(currentPath, true, 1)
+	if err != nil {
+		return err
+	}
+	cfg := defaultNamespaceConfig()
+	_, err = sqlite.GetMeta(current, "namespace_config", "self", &cfg)
+	if err := errors.Join(err, current.Close()); err != nil {
+		return err
+	}
+	db, err := sqlite.OpenImportedDatabase(stagedPath)
+	if err != nil {
+		return err
+	}
+	err = configureImportDatabase(db, stagedPath, cfg)
+	return errors.Join(err, db.Close())
+}
+
+func configureImportDatabase(db *sql.DB, path string, cfg domain.NamespaceConfig) error {
 	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
 		return err
 	}

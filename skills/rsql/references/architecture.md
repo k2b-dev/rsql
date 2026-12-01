@@ -95,8 +95,9 @@ split with `Admin()` and `Database(namespace)`.
   so a stale lazy-open handle cannot survive into a replacement copy.
 - Detached closes remain tracked until pool shutdown finishes. Lazy opens and
   delete/import drains wait for that close before reusing a path. Database
-  import retains its reservation through upload, validation, and both renames.
-- Duplicate staging lives in `namespaces/.staging`; startup sweeps known copy
+  import reserves only the final config/quota refresh and atomic rename, after
+  uploading and validating privately while the namespace remains available.
+- Duplicate/import staging lives in `namespaces/.staging`; startup sweeps known copy
   files there and known temporary exports without scanning tenant directories.
   Publication syncs the completed file and its destination directory.
 
