@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -116,7 +117,7 @@ func TestFirstWriteInitializesPartialNamespace(t *testing.T) {
 	}
 }
 
-func TestStartupLeavesTransientDirectoriesUntouched(t *testing.T) {
+func TestStartupPreservesUnmanagedTransientFiles(t *testing.T) {
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "exports", "stale.db")
 	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
@@ -133,6 +134,58 @@ func TestStartupLeavesTransientDirectoriesUntouched(t *testing.T) {
 	t.Cleanup(func() { _ = svc.Close() })
 	if _, err := os.Stat(stale); err != nil {
 		t.Fatalf("startup scanned or removed transient file: %v", err)
+	}
+}
+
+func TestStartupCleansOnlyKnownStagingFiles(t *testing.T) {
+	dir := t.TempDir()
+	staging := filepath.Join(dir, "namespaces", ".staging")
+	exports := filepath.Join(dir, "exports")
+	for _, path := range []string{staging, exports} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed := []string{
+		filepath.Join(staging, "duplicate-123.db"),
+		filepath.Join(staging, "duplicate-123.db-journal"),
+		filepath.Join(exports, "export-456.db"),
+		filepath.Join(exports, "export-456.db-wal"),
+		filepath.Join(exports, "export-456.db-shm"),
+	}
+	// Exceed one cleanup batch, so deleting entries during iteration cannot
+	// accidentally skip an old copy.
+	for i := range 130 {
+		removed = append(removed, filepath.Join(staging, fmt.Sprintf("duplicate-%d.db", i)))
+	}
+	preserved := []string{filepath.Join(staging, "notes.txt"), filepath.Join(exports, "backup.db")}
+	for _, path := range append(removed, preserved...) {
+		if err := os.WriteFile(path, []byte("staging"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	directory := filepath.Join(staging, "duplicate-directory.db")
+	if err := os.Mkdir(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	preserved = append(preserved, directory)
+	svc, err := New(dir, 0, 128, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	for _, path := range removed {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("startup retained staging file %s: %v", path, err)
+		}
+	}
+	for _, path := range preserved {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("startup removed unrelated entry %s: %v", path, err)
+		}
+	}
+	if got := svc.ns.OpenCount(); got != 0 {
+		t.Fatalf("staging sweep opened %d tenant handles", got)
 	}
 }
 

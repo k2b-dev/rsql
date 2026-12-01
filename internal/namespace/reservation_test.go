@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -81,6 +82,90 @@ func TestReservationInvalidatesOpenAlreadyInFlight(t *testing.T) {
 		t.Fatalf("target was not released: %v", err)
 	}
 	release()
+}
+
+func TestDetachedCloseBlocksReopenAndRemoval(t *testing.T) {
+	for _, kind := range []string{"idle", "excess", "explicit"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), DefaultLifecycleTimeout)
+			defer cancel()
+			closing, resume := make(chan struct{}), make(chan struct{})
+			var once, releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(resume) }) }
+			m := NewManager(Config{IdleTimeout: time.Hour, MaxRetained: 2, OnWriteClose: func(name, _ string, _ *sql.DB) {
+				if name == "target" {
+					once.Do(func() {
+						close(closing)
+						select {
+						case <-resume:
+						case <-ctx.Done():
+						}
+					})
+				}
+			}})
+			defer m.Close()
+			defer release()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "target.db")
+			for _, name := range []string{"target", "other"} {
+				if err := m.WithWrite(name, filepath.Join(dir, name+".db"), func(*sql.DB) error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.handles["target"].lastUsed = 1
+			m.cfg.MaxRetained = 1
+			done := make(chan error, 1)
+			go func() {
+				switch kind {
+				case "idle":
+					m.collectIdle()
+				case "excess":
+					m.collectExcess("other")
+				case "explicit":
+					done <- m.CloseHandle("target")
+					return
+				}
+				done <- nil
+			}()
+			select {
+			case <-closing:
+			case <-ctx.Done():
+				t.Fatal("target close did not start")
+			}
+			// These deliberately shorter caller deadlines prove both waits are
+			// cancellable while the pool close remains blocked.
+			readCtx, stopRead := context.WithTimeout(ctx, 10*time.Millisecond)
+			err := m.WithReadContext(readCtx, "target", path, func(*sql.DB) error { return nil })
+			stopRead()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("reopen overtook close: %v", err)
+			}
+			closeCtx, stopClose := context.WithTimeout(ctx, 10*time.Millisecond)
+			unlock, err := m.CloseAndReserve(closeCtx, "target")
+			stopClose()
+			if unlock != nil {
+				unlock()
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("removal overtook close: %v", err)
+			}
+			if err := m.WithReadContext(ctx, "other", filepath.Join(dir, "other.db"), func(*sql.DB) error { return nil }); err != nil {
+				t.Fatalf("unrelated namespace blocked: %v", err)
+			}
+			release()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("target close did not finish")
+			}
+			if err := m.WithReadContext(ctx, "target", path, func(*sql.DB) error { return nil }); err != nil {
+				t.Fatalf("reopen after close: %v", err)
+			}
+		})
+	}
 }
 
 func TestCloseAndReserveHonorsCancellation(t *testing.T) {

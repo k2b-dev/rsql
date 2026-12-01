@@ -93,6 +93,12 @@ split with `Admin()` and `Database(namespace)`.
 - Delete keeps the name reserved while draining the handle and removing the
   file and registry entry. Its drain uses the 10-second default query timeout,
   so a stale lazy-open handle cannot survive into a replacement copy.
+- Detached closes remain tracked until pool shutdown finishes. Lazy opens and
+  delete/import drains wait for that close before reusing a path. Database
+  import retains its reservation through upload, validation, and both renames.
+- Duplicate staging lives in `namespaces/.staging`; startup sweeps known copy
+  files there and known temporary exports without scanning tenant directories.
+  Publication syncs the completed file and its destination directory.
 
 ## Shutdown
 

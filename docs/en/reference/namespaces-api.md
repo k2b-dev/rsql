@@ -5,7 +5,7 @@ section: API Reference
 order: 120
 description: Provision, configure, copy, import, export, and delete databases.
 tags: [api, namespaces, control-plane]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # Namespace API
@@ -135,6 +135,9 @@ GET /v1/namespaces/tenant_01/export
 The response is an `application/octet-stream` attachment named
 `tenant_01.db`. Consume it as a stream.
 
+Startup removes leftover internal duplicate and export staging files from a
+previous process. Store backups outside rsql's internal staging directories.
+
 ## Import
 
 Send multipart form data with one field named `file`.
@@ -162,6 +165,11 @@ CSV rows are read into memory before insertion. Uploads above
 by progress, not by its total duration: each read must arrive within
 `read-timeout-ms`. Database import validates the uploaded SQLite file and quota
 before replacement.
+
+Database import reserves the name while receiving, validating, and replacing
+the file. Concurrent requests return `409 conflict`. It waits up to 10 seconds
+for active operations and pool closes before starting; a drain timeout returns
+`408 sql_timeout` and leaves the current file and registry entry intact.
 
 An imported file must contain only a schema that rsql or bound SQL could have
 created: rsql's internal tables and structured objects as rsql writes them,

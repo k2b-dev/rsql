@@ -122,6 +122,9 @@ func TestDuplicateExcludesTargetRequests(t *testing.T) {
 			if !errors.As(err, &domainErr) || domainErr.HTTPStatus != 409 {
 				t.Fatalf("expected HTTP 409, got %v", err)
 			}
+			if domainErr.Message != "namespace name is busy; retry shortly" {
+				t.Fatalf("busy name must be distinguishable from a constraint conflict: %s", domainErr.Message)
+			}
 		})
 	}
 	// Unrelated namespaces remain available while this copy is paused.
@@ -271,7 +274,7 @@ func TestFailedDuplicateReleasesTarget(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed duplicate left a target: %v", err)
 	}
-	files, err := filepath.Glob(filepath.Join(filepath.Dir(path), "duplicate-*"))
+	files, err := filepath.Glob(filepath.Join(svc.dataDir, "namespaces", ".staging", "duplicate-*"))
 	if err != nil || len(files) != 0 {
 		t.Fatalf("failed duplicate left temporary files %v: %v", files, err)
 	}

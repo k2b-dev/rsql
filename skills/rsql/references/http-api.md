@@ -67,6 +67,13 @@ Delete also reserves the name until removal finishes. New requests return
 finish within 10 seconds (the default namespace query timeout), deletion
 returns `408` (`sql_timeout`) and preserves the namespace for a retry.
 
+Database import holds the same reservation through upload, validation, and
+replacement, with the same 10-second drain limit. Busy names return `409
+conflict` with `namespace name is busy; retry shortly`; retry with bounded
+backoff. Lifecycle `408` messages identify deletion or import rather than a
+SQL statement. Startup removes known duplicate/export staging files left by
+the previous process; durable backups belong outside those directories.
+
 ## Schema and indexes
 
 | Method | Path | Success |

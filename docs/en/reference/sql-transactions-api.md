@@ -5,7 +5,7 @@ section: API Reference
 order: 162
 description: Execute bound SQL writes and atomic transactions within one namespace.
 tags: [api, sql, transactions, limits]
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # SQL Writes and Transactions
@@ -230,9 +230,14 @@ use temporary files rather than retaining their entire input in memory.
 | `sql_limit_exceeded` | 413 | Reduce parameters/results or split independent work |
 | `sql_timeout` | 408 | Reduce work or improve indexes before retrying |
 | `read_only` | 405 | Use `/query` for reads or change the namespace configuration |
-| `conflict` | 409 | Resolve the constraint violation |
+| `conflict` | 409 | Resolve the constraint violation, or retry a busy namespace name with bounded backoff |
 | `quota_exceeded` | 507 | Free pages or increase the namespace quota |
 | `database_busy` | 503 | Retry with bounded backoff |
+
+When `conflict` has the message `namespace name is busy; retry shortly`, a
+namespace lifecycle operation holds the name. Retry after it finishes; the SQL
+has not run. Other constraint conflicts require correcting the statement or
+data. See [Errors and headers](/en/reference/errors-and-headers).
 
 ## Events and schema history
 

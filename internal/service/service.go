@@ -47,6 +47,9 @@ type Service struct {
 
 // New creates a service instance.
 func New(dataDir string, idleTimeout time.Duration, maxOpenNamespaces, namespaceReadConns int) (*Service, error) {
+	if err := cleanupStaging(dataDir); err != nil {
+		return nil, err
+	}
 	reg, err := control.Open(dataDir)
 	if err != nil {
 		return nil, err
@@ -377,6 +380,10 @@ func (s *Service) UpdateNamespaceConfig(name string, cfg domain.NamespaceConfig)
 
 // DeleteNamespace deletes namespace DB and lookup record.
 func (s *Service) DeleteNamespace(name string) error {
+	return s.deleteNamespace(context.Background(), name)
+}
+
+func (s *Service) deleteNamespace(ctx context.Context, name string) error {
 	rec, err := s.registry.Get(name)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -385,11 +392,9 @@ func (s *Service) DeleteNamespace(name string) error {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to read namespace", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), statementTimeout(defaultNamespaceConfig().QueryTimeout))
-	defer cancel()
-	release, err := s.ns.CloseAndReserve(ctx, name)
+	release, err := s.reserveNamespace(ctx, name, "deletion")
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
 	defer release()
 	if err := os.Remove(rec.DBPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -429,14 +434,22 @@ func (s *Service) DuplicateNamespace(source, target string) (map[string]any, err
 		return nil, domain.WrapError(domain.ErrConflict, 409, "target namespace already exists", err)
 	}
 	published := false
+	linked := false
 	defer func() {
 		if !published {
+			if linked {
+				_ = os.Remove(targetPath)
+			}
 			_ = s.registry.Delete(target)
 		}
 	}()
 	// Keep incomplete output away from the public path. Link publishes the
 	// completed file atomically and refuses to overwrite an unexpected file.
-	f, err := os.CreateTemp(filepath.Dir(targetPath), "duplicate-*.db")
+	staging := filepath.Join(s.dataDir, "namespaces", ".staging")
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to create duplicate staging directory", err)
+	}
+	f, err := os.CreateTemp(staging, "duplicate-*.db")
 	if err != nil {
 		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to create duplicate file", err)
 	}
@@ -454,8 +467,15 @@ func (s *Service) DuplicateNamespace(source, target string) (map[string]any, err
 		}
 		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to duplicate namespace", err)
 	}
+	if err := syncPath(f.Name()); err != nil {
+		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to sync duplicate namespace", err)
+	}
 	if err := os.Link(f.Name(), targetPath); err != nil {
 		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to publish duplicate namespace", err)
+	}
+	linked = true
+	if err := syncPath(filepath.Dir(targetPath)); err != nil {
+		return nil, domain.WrapError(domain.ErrInternal, 500, "failed to sync duplicate namespace directory", err)
 	}
 	published = true
 	_ = s.telemetry.Purge(target)
@@ -517,6 +537,11 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 	if err != nil {
 		return err
 	}
+	release, err := s.reserveNamespace(context.Background(), name, "import")
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	tmp := rec.DBPath + ".import.tmp"
 	backup := rec.DBPath + ".import.backup"
@@ -548,24 +573,12 @@ func (s *Service) ImportNamespaceDB(name string, src io.Reader) error {
 		return mapErr(err)
 	}
 
-	if err := s.ns.CloseHandle(name); err != nil {
-		if errors.Is(err, namespace.ErrReserved) {
-			return mapErr(err)
-		}
-		return domain.WrapError(domain.ErrInternal, 500, "failed to close namespace handle", err)
-	}
 	if err := os.Rename(rec.DBPath, backup); err != nil {
 		return domain.WrapError(domain.ErrInternal, 500, "failed to preserve current namespace database", err)
 	}
 	if err := os.Rename(tmp, rec.DBPath); err != nil {
 		_ = os.Rename(backup, rec.DBPath)
 		return domain.WrapError(domain.ErrInternal, 500, "failed to replace namespace database", err)
-	}
-	if err := s.ns.WithWrite(name, rec.DBPath, func(*sql.DB) error { return nil }); err != nil {
-		_ = s.ns.CloseHandle(name)
-		_ = os.Remove(rec.DBPath)
-		_ = os.Rename(backup, rec.DBPath)
-		return domain.WrapError(domain.ErrInternal, 500, "failed to configure imported namespace database", err)
 	}
 	_ = os.Remove(backup)
 	return nil
@@ -616,7 +629,7 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	if cfg.MaxDBSize > 0 && storage.AllocatedBytes > cfg.MaxDBSize {
 		return domain.NewError(domain.ErrQuotaExceeded, 507, "import exceeds namespace storage quota")
 	}
-	return nil
+	return sqlite.ApplyNamespaceConfig(db, cfg)
 }
 
 // ImportNamespaceCSV imports CSV rows into a table.
@@ -1372,7 +1385,10 @@ func mapErr(err error) error {
 		return derr
 	}
 	if errors.Is(err, namespace.ErrReserved) {
-		return domain.NewError(domain.ErrConflict, 409, "namespace name is in use or being created")
+		return domain.NewError(domain.ErrConflict, 409, "namespace name is busy; retry shortly")
+	}
+	if errors.Is(err, namespace.ErrExists) {
+		return domain.NewError(domain.ErrConflict, 409, "namespace already exists")
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(domain.ErrNotFound, 404, "resource not found")
