@@ -89,7 +89,10 @@ FTS5 overwrites require namespace `fts_secure_delete=true` at FTS table creation
 the default is false. Purge returns `409 fts_purge_disabled` if any
 FTS5 table exists without it, or `409 fts_residue` if it was enabled on existing
 index segments. Recreate affected FTS tables while enabled; export/import alone
-preserves that status. Purge drains the WAL and rollback journal,
+preserves that status. Importing into a protected namespace marks every FTS
+table with index segments, including genuine rsql exports; recreate those
+tables before purge can return `204`. A changed native overwrite setting also
+returns `409 fts_residue`. Purge drains the WAL and rollback journal,
 including on read-only namespaces. Retry busy or timed-out finalization. See
 `references/storage-and-queries.md` for the backup and imported-file boundaries.
 

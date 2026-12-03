@@ -732,8 +732,10 @@ func configureImportDatabase(db *sql.DB, path string, cfg domain.NamespaceConfig
 		return err
 	}
 	defer tx.Rollback()
-	if err := sqlite.MarkFTSResidueOnOptIn(ctx, tx, cfg.FTSSecureDelete); err != nil {
-		return err
+	if cfg.FTSSecureDelete {
+		if err := sqlite.MarkFTSResidue(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if err := sqlite.ConfigureFTSSecureDelete(ctx, tx, cfg.FTSSecureDelete); err != nil {
 		return err

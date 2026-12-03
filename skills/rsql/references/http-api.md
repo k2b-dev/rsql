@@ -92,6 +92,10 @@ Purge returns `409 fts_purge_disabled` if FTS5 tables exist without this opt-in.
 Enabling it on existing index segments records possible older remnants and
 returns `409 fts_residue` until the affected FTS tables are recreated while
 enabled. Export/import alone preserves this status.
+Importing into a namespace with `fts_secure_delete=true` marks every FTS table
+with index segments, even from a genuine rsql export; recreate those tables
+before purge can return `204`. A changed native overwrite setting also returns
+`409 fts_residue`.
 Purge does not rebuild indexes. Commit retention deletions first,
 then retry `503 database_busy` or `408 sql_timeout` until purge succeeds.
 Read-only namespaces allow purge and retain their row-write restriction.

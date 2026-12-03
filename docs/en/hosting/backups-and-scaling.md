@@ -61,6 +61,13 @@ while the setting is enabled, indexing only content that should remain. For a
 structured FTS index, delete and recreate the index through the schema API.
 A compact export alone does not remove historical FTS entries.
 
+Importing into a namespace with `fts_secure_delete=true` also marks every FTS
+table that contains index segments, regardless of the uploaded file's settings.
+This includes genuine rsql exports, even those taken after a successful purge.
+Recreate those FTS tables after import before expecting purge to return `204`.
+Purge also returns `409 fts_residue` if a table's native overwrite setting no
+longer matches the namespace protection; recreate the affected table.
+
 After committing all deletions and removing application-owned copies, call:
 
 ```http
@@ -119,6 +126,12 @@ curl -X POST http://rsql:8080/v1/namespaces/tenant_01/import \
 
 Imports are control-plane operations. Coordinate application writes during a
 restore and verify the namespace overview afterward.
+
+If the destination has `fts_secure_delete=true`, recreate imported FTS tables
+that contain index segments before finalizing retention deletions. Import
+returns success, but purge returns `409 fts_residue` until this is done. Keep
+the retained source content available when recreating the indexes. See
+[Purge deleted content](#purge-deleted-content).
 
 ## CSV movement
 

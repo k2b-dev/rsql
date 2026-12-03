@@ -359,7 +359,7 @@ func TestPurgeRechecksFTSOverwriteSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	var e *domain.Error
-	if err := svc.Purge(context.Background(), "protected"); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+	if err := svc.Purge(context.Background(), "protected"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue || e.HTTPStatus != 409 {
 		t.Fatalf("purge accepted unprotected FTS: %v", err)
 	}
 }
@@ -463,7 +463,7 @@ func TestFTSOptInMarksPreviouslyConfiguredSegments(t *testing.T) {
 	}
 }
 
-func TestFTSProtectedSegmentsStayPurgeable(t *testing.T) {
+func TestFTSProtectedSegmentsRequireRecreationAfterImport(t *testing.T) {
 	svc := newTestService(t)
 	cfg := defaultNamespaceConfig()
 	cfg.FTSSecureDelete = true
@@ -491,9 +491,62 @@ func TestFTSProtectedSegmentsStayPurgeable(t *testing.T) {
 	if err := svc.ImportNamespaceDB("target", bytes.NewReader(content)); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"source", "target"} {
-		if err := svc.Purge(context.Background(), name); err != nil {
-			t.Fatalf("protected segments incorrectly marked in %s: %v", name, err)
+	if err := svc.Purge(context.Background(), "source"); err != nil {
+		t.Fatalf("configuration update marked protected segments: %v", err)
+	}
+	var e *domain.Error
+	if err := svc.Purge(context.Background(), "target"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue || e.HTTPStatus != 409 {
+		t.Fatalf("imported segments accepted without recreation: %v", err)
+	}
+	for _, query := range []string{`DROP TABLE search`, `CREATE VIRTUAL TABLE search USING fts5(body)`, `INSERT INTO search(body) VALUES('protected document')`} {
+		if _, err := svc.ExecSQL(context.Background(), "target", sqlite.TransactionStatement{SQL: query}); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if err := svc.Purge(context.Background(), "target"); err != nil {
+		t.Fatalf("recreated imported table cannot purge: %v", err)
+	}
+}
+
+func TestFTSImportDoesNotTrustProtectionMetadata(t *testing.T) {
+	svc := newTestService(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "source"}); err != nil {
+		t.Fatal(err)
+	}
+	const pattern = "rsqlimporthistoricftsresidueabcdefghijk"
+	for _, query := range []string{
+		`CREATE VIRTUAL TABLE search USING fts5(body)`,
+		`INSERT INTO search(body) VALUES('` + pattern + `')`,
+		`DELETE FROM search`,
+	} {
+		if _, err := svc.ExecSQL(context.Background(), "source", sqlite.TransactionStatement{SQL: query}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exported, err := svc.ExportNamespace("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An uploaded file can claim protection without having protected its past.
+	content = tamper(t, content,
+		`UPDATE _meta SET metadata_json=json_set(metadata_json,'$.fts_secure_delete',json('true')) WHERE entity_type='namespace_config' AND entity_name='self'`,
+		`INSERT INTO search(search,rank) VALUES('secure-delete',1)`,
+		`DELETE FROM _meta WHERE entity_type='fts_residue_possible'`)
+	if !bytes.Contains(content, []byte(pattern)) {
+		t.Fatal("fixture did not retain the historic FTS term")
+	}
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: domain.NamespaceConfig{FTSSecureDelete: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ImportNamespaceDB("target", bytes.NewReader(content)); err != nil {
+		t.Fatal(err)
+	}
+	var e *domain.Error
+	if err := svc.Purge(context.Background(), "target"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue || e.HTTPStatus != 409 {
+		t.Fatalf("uploaded protection metadata accepted as history: %v", err)
 	}
 }

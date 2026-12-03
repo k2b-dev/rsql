@@ -96,6 +96,9 @@ FTS update/delete costs can increase substantially. Purge returns
 Enabling it on a table with existing index segments records possible older
 remnants and makes purge return `409 fts_residue` until the affected FTS table
 is dropped and recreated with the setting enabled. Export/import preserves
-this status; a compact export alone does not clean those entries. After
+this status; a compact export alone does not clean those entries. Importing
+into a namespace with this setting enabled marks every FTS table containing
+index segments, including tables from genuine rsql exports. Recreate those
+tables before expecting purge to return `204`. After
 committing retention deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
 to drain the WAL and any remaining rollback journal.

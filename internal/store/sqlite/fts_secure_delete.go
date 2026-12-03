@@ -120,8 +120,8 @@ func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, ena
 
 // MarkFTSResidueOnOptIn records the history boundary before changing the stored
 // namespace setting. A table's current secure-delete=1 does not prove that its
-// older segments were protected. Imports use the uploaded namespace_config as
-// this history boundary, then persist the destination configuration.
+// older segments were protected. Only use the stored flag for an existing
+// namespace; imported metadata cannot establish protection history.
 func MarkFTSResidueOnOptIn(ctx context.Context, conn ftsConfigConnection, enabled bool) error {
 	if !enabled {
 		return nil
@@ -133,6 +133,13 @@ func MarkFTSResidueOnOptIn(ctx context.Context, conn ftsConfigConnection, enable
 	if wasEnabled {
 		return nil
 	}
+	return MarkFTSResidue(ctx, conn)
+}
+
+// MarkFTSResidue marks every FTS table with segments, regardless of its current
+// configuration. Imports into protected namespaces cannot trust uploaded flags
+// or markers, including files originally exported by rsql.
+func MarkFTSResidue(ctx context.Context, conn ftsConfigConnection) error {
 	names, err := ftsTableNames(ctx, conn)
 	if err != nil {
 		return err
@@ -173,15 +180,15 @@ func CheckFTSSecureDelete(ctx context.Context, conn ftsConfigConnection) error {
 	return nil
 }
 
-// CheckFTSResidue refuses to confirm erasure for indexes enabled after they
-// already contained segments. Dropped indexes no longer block finalization.
+// CheckFTSResidue refuses to confirm erasure for indexes whose protection
+// history cannot be verified. Dropped indexes no longer block finalization.
 func CheckFTSResidue(ctx context.Context, conn ftsConfigConnection) error {
 	var residue bool
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM _meta m JOIN pragma_table_list t ON t.schema='main' AND t.type='virtual' AND t.name=m.entity_name WHERE m.entity_type='fts_residue_possible')`).Scan(&residue); err != nil {
 		return err
 	}
 	if residue {
-		return domain.NewError(domain.ErrFTSResidue, 409, "FTS indexes enabled after containing data may retain older entries; recreate the affected FTS tables with fts_secure_delete enabled before confirming purge")
+		return domain.NewError(domain.ErrFTSResidue, 409, "FTS indexes may retain older entries; recreate the affected FTS tables with fts_secure_delete enabled before confirming purge")
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -126,5 +127,26 @@ func TestFTSResidueSurvivesSchemaAPIRename(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 409 || result.Error != "fts_residue" {
 		t.Fatalf("renamed residue accepted: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+}
+
+func TestPurgeHTTPUnprotectedFTSIsConflict(t *testing.T) {
+	h, svc := newAPIForTest(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "protected", Config: domain.NamespaceConfig{FTSSecureDelete: true}}); err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, doReq(t, h, "POST", "/v1/protected/query/exec", map[string]any{"sql": `CREATE VIRTUAL TABLE search USING fts5(body)`}, nil), 200)
+	if err := svc.WithNamespaceWrite("protected", func(db *sql.DB) error {
+		_, err := db.Exec(`INSERT INTO search(search,rank) VALUES('secure-delete',0)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := doReq(t, h, "POST", "/v1/protected/purge", nil, nil)
+	var result struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 409 || result.Error != "fts_residue" {
+		t.Fatalf("unprotected FTS purge response: %d %s (%v)", rec.Code, rec.Body.String(), err)
 	}
 }

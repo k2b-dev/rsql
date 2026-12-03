@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"github.com/k2b-dev/rsql/internal/domain"
 	"github.com/k2b-dev/rsql/internal/store/sqlite"
@@ -36,6 +37,10 @@ func (s *Service) Purge(ctx context.Context, ns string) error {
 		}
 		if cfg.FTSSecureDelete {
 			if err := sqlite.CheckFTSSecureDelete(ctx, db); err != nil {
+				var e *domain.Error
+				if errors.As(err, &e) && e.Code == domain.ErrSQLForbidden {
+					return domain.NewError(domain.ErrFTSResidue, 409, "FTS5 overwrite configuration changed; recreate the affected FTS tables with fts_secure_delete enabled before confirming purge")
+				}
 				return err
 			}
 		}

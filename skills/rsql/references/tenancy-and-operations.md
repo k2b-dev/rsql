@@ -132,6 +132,10 @@ containing FTS5 without it with `409 fts_purge_disabled`.
 Enabling it on existing segments records possible older entries and makes purge
 return `409 fts_residue` until the affected FTS tables are recreated while
 enabled. Export/import alone preserves that status.
+Imports into a protected namespace mark every FTS table with index segments,
+even from genuine rsql exports. Recreate those tables after import before
+expecting purge `204`. A changed native overwrite setting also returns
+`409 fts_residue`.
 Read-only namespaces allow this maintenance. New exports and duplicates after
 a successful purge contain no destroyed content; previously created backups
 remain independent copies. See

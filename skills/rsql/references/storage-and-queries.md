@@ -107,6 +107,10 @@ Any FTS5 table with the setting disabled makes purge return
 `409 fts_purge_disabled`. Enabling it on existing segments records possible
 older remnants and makes purge return `409 fts_residue`. Recreate each affected
 FTS table while enabled; export/import alone preserves the status.
+Importing with destination `fts_secure_delete=true` marks all FTS tables with
+index segments, including genuine rsql exports. Recreate those tables after
+import before expecting purge `204`. If a table's native overwrite setting
+changes, purge also returns `409 fts_residue` and requires recreation.
 Purge never optimizes the index. Connections set `journal_size_limit=0`.
 With FTS overwrites enabled, maintenance commands are managed by rsql.
 SQL and stored triggers may use

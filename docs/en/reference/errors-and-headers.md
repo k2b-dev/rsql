@@ -56,7 +56,7 @@ Stable error codes include:
 | `sql_limit_exceeded` | `413` | SQL request, parameter, result, or compilation budget exceeded |
 | `quota_exceeded` | `507` | SQLite storage exhausted: namespace page quota or disk space |
 | `fts_purge_disabled` | `409` | Namespace contains FTS5 tables with `fts_secure_delete=false`; purge cannot confirm FTS destruction |
-| `fts_residue` | `409` | FTS overwrites were enabled on existing index segments; recreate the affected FTS tables with the setting enabled before confirming purge |
+| `fts_residue` | `409` | FTS protection history is uncertain after late opt-in, import with index segments, or a changed native overwrite setting; recreate affected FTS tables with `fts_secure_delete=true` before confirming purge |
 | `import_too_large` | `413` | Import upload exceeds `max-import-bytes` |
 | `database_busy` | `503` | SQLite could not acquire required access |
 | `internal_error` | `500` | Unexpected server failure |

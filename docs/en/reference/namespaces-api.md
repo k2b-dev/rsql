@@ -201,3 +201,9 @@ view that reads internal data, or an unsupported virtual table, rejects the
 import with `400` (`validation_failed` or `sql_forbidden`); the namespace keeps
 its current database. The namespace configuration, including quota and
 `read_only`, always comes from rsql, never from the file.
+
+When the destination has `fts_secure_delete=true`, every imported FTS table
+with index segments requires recreation before purge can return `204`.
+This applies even to genuine rsql exports and files claiming that FTS
+overwrites were enabled. Until recreation, purge returns `409 fts_residue`.
+See [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content).
