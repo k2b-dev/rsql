@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -134,6 +135,9 @@ func TestFTSNamespaceDefaultOptInAndDisable(t *testing.T) {
 		}
 	}
 	assertSetting(0)
+	if _, err := svc.ExecSQL(context.Background(), "defaultfts", sqlite.TransactionStatement{SQL: `INSERT INTO search(body) VALUES('existing index content')`}); err != nil {
+		t.Fatal(err)
+	}
 	var e *domain.Error
 	if err := svc.Purge(context.Background(), "defaultfts"); !errors.As(err, &e) || e.Code != domain.ErrFTSPurgeDisabled || e.HTTPStatus != 409 {
 		t.Fatalf("unconfigured FTS purge: %v", err)
@@ -166,8 +170,115 @@ func TestFTSNamespaceDefaultOptInAndDisable(t *testing.T) {
 	if err := svc.WithNamespaceWrite("defaultfts", func(db *sql.DB) error { assertFTSOverwritesEnabled(t, db, "another"); return nil }); err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.Purge(context.Background(), "defaultfts"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue || e.HTTPStatus != 409 {
+		t.Fatalf("late opt-in purge: %v", err)
+	}
+	for _, query := range []string{`DROP TABLE search`, `CREATE VIRTUAL TABLE search USING fts5(body)`} {
+		if _, err := svc.ExecSQL(context.Background(), "defaultfts", sqlite.TransactionStatement{SQL: query}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := svc.Purge(context.Background(), "defaultfts"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFTSLateOptInResidueSurvivesExportImport(t *testing.T) {
+	for _, definition := range []string{`fts5(body)`, `fts5(body, content='', contentless_delete=1)`} {
+		t.Run(definition, func(t *testing.T) {
+			svc := newTestService(t)
+			if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "latefts"}); err != nil {
+				t.Fatal(err)
+			}
+			exec := func(ns, query string, params ...any) {
+				t.Helper()
+				if _, err := svc.ExecSQL(context.Background(), ns, sqlite.TransactionStatement{SQL: query, Params: params}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const pattern = "rsqlhistoricftsresidueabcdefghijklm"
+			for _, name := range []string{"search", "another"} {
+				exec("latefts", `CREATE VIRTUAL TABLE `+name+` USING `+definition)
+				exec("latefts", `INSERT INTO `+name+`(body) VALUES(?)`, pattern)
+				exec("latefts", `DELETE FROM `+name)
+			}
+			// No live rows remain. Native index segments can still carry the
+			// deleted term, including in a compact export; opt-in cannot erase it.
+			before, err := svc.ExportNamespace("latefts")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(before)
+			if err != nil || !bytes.Contains(data, []byte(pattern)) {
+				t.Fatalf("fixture has no historic FTS term: %v", err)
+			}
+			cfg, err := svc.GetNamespaceConfig("latefts")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.FTSSecureDelete = true
+			if _, err := svc.UpdateNamespaceConfig("latefts", cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertResidue := func(ns string) {
+				t.Helper()
+				var e *domain.Error
+				if err := svc.Purge(context.Background(), ns); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue || e.HTTPStatus != 409 {
+					t.Fatalf("historic FTS residue accepted in %s: %v", ns, err)
+				}
+			}
+			assertResidue("latefts")
+			if err := svc.ns.CloseHandle("latefts"); err != nil {
+				t.Fatal(err)
+			}
+			assertResidue("latefts")
+			exported, err := svc.ExportNamespace("latefts")
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err = os.ReadFile(exported)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "importedfts", Config: cfg}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ImportNamespaceDB("importedfts", bytes.NewReader(data)); err != nil {
+				t.Fatal(err)
+			}
+			assertResidue("importedfts")
+			exec("latefts", `ALTER TABLE search RENAME TO renamedsearch`)
+			assertResidue("latefts")
+			exec("latefts", `DROP TABLE another`)
+			assertResidue("latefts") // The renamed table alone must still block.
+			exec("latefts", `CREATE VIRTUAL TABLE another USING `+definition)
+			exec("latefts", `ALTER TABLE renamedsearch RENAME TO search`)
+			for i, name := range []string{"another", "search"} {
+				exec("latefts", `DROP TABLE `+name)
+				exec("latefts", `CREATE VIRTUAL TABLE `+name+` USING `+definition)
+				if i == 0 {
+					assertResidue("latefts") // The second marked table still blocks.
+				}
+			}
+			if err := svc.Purge(context.Background(), "latefts"); err != nil {
+				t.Fatal(err)
+			}
+			path := control.PathFor(svc.dataDir, "latefts")
+			exported, err = svc.ExportNamespace("latefts")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{path, path + "-wal", path + "-journal", exported} {
+				data, err := os.ReadFile(file)
+				if errors.Is(err, os.ErrNotExist) && file != path && file != exported {
+					continue
+				}
+				if err != nil || bytes.Contains(data, []byte(pattern)) {
+					t.Fatalf("recreated index retained old term in %s: %v", file, err)
+				}
+			}
+			assertResidue("importedfts") // Clearing one namespace cannot clear another.
+		})
 	}
 }
 
@@ -188,5 +299,44 @@ func TestFTSImportUsesDefaultNamespaceSetting(t *testing.T) {
 		if err := db.QueryRow(`SELECT v FROM "` + name + `_config" WHERE k='secure-delete'`).Scan(&setting); err != nil || setting != 0 {
 			t.Fatalf("import retained FTS setting %d: %v", setting, err)
 		}
+	}
+}
+
+func TestFTSStructuredRecreationClearsResidue(t *testing.T) {
+	svc := newTestService(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "structuredfts"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.CreateTableOrView("structuredfts", domain.TableCreateRequest{Type: "table", Name: "notes", Columns: []domain.ColumnDefinition{{Name: "body", Type: "text"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.InsertRows("structuredfts", "notes", []map[string]any{{"body": "retained live document"}}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	create := func() {
+		t.Helper()
+		if err := svc.CreateIndex("structuredfts", "notes", domain.IndexCreateRequest{Type: "fts", Columns: []string{"body"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create()
+	cfg, err := svc.GetNamespaceConfig("structuredfts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FTSSecureDelete = true
+	if _, err := svc.UpdateNamespaceConfig("structuredfts", cfg); err != nil {
+		t.Fatal(err)
+	}
+	var e *domain.Error
+	if err := svc.Purge(context.Background(), "structuredfts"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue {
+		t.Fatalf("structured FTS residue accepted: %v", err)
+	}
+	if err := svc.DeleteIndex("structuredfts", "notes", "_fts_notes", nil); err != nil {
+		t.Fatal(err)
+	}
+	create()
+	if err := svc.Purge(context.Background(), "structuredfts"); err != nil {
+		t.Fatal(err)
 	}
 }

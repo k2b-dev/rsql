@@ -23,6 +23,22 @@ describe("rsql client e2e", () => {
       await expectOk(db.query.exec({ sql: "INSERT INTO search(body) VALUES(?)", params: ["destroyedcontent"] }));
       await expectOk(db.query.exec({ sql: "DELETE FROM search" }));
       expect((await db.purge()).status).toBe(204);
+      await expectOk(client.namespaces.update("fts_retention", {
+        journal_mode: "wal", busy_timeout: 5000, query_timeout: 10000, fts_secure_delete: false,
+      }));
+      await expectOk(db.query.exec({ sql: "INSERT INTO search(body) VALUES(?)", params: ["oldercontent"] }));
+      await expectOk(client.namespaces.update("fts_retention", {
+        journal_mode: "wal", busy_timeout: 5000, query_timeout: 10000, fts_secure_delete: true,
+      }));
+      const residue = await db.purge();
+      expect(residue.ok).toBe(false);
+      if (!residue.ok) {
+        expect(residue.status).toBe(409);
+        expect(residue.error.error).toBe("fts_residue");
+      }
+      await expectOk(db.query.exec({ sql: "DROP TABLE search" }));
+      await expectOk(db.query.exec({ sql: "CREATE VIRTUAL TABLE search USING fts5(body)" }));
+      expect((await db.purge()).status).toBe(204);
     });
   });
   test("namespace + schema + row + query lifecycle", async () => {

@@ -18,6 +18,7 @@ const (
 	ErrQuotaExceeded     ErrorCode = "quota_exceeded"
 	ErrDatabaseBusy      ErrorCode = "database_busy"
 	ErrFTSPurgeDisabled  ErrorCode = "fts_purge_disabled"
+	ErrFTSResidue        ErrorCode = "fts_residue"
 	ErrSQLForbidden      ErrorCode = "sql_forbidden"
 	ErrSQLTimeout        ErrorCode = "sql_timeout"
 	ErrSQLLimitExceeded  ErrorCode = "sql_limit_exceeded"

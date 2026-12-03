@@ -101,11 +101,13 @@ Every physical namespace connection uses `secure_delete=ON` to overwrite freed
 B-tree content on DELETE and UPDATE, including setting a value to NULL. After
 committing a retention sweep, call `POST /v1/:ns/purge` (Go `db.Purge(ctx)`,
 TypeScript `client.ns(name).purge()`). Namespace `fts_secure_delete` defaults to
-false. Set it true before retention writes for FTS5 incremental overwrites;
+false. Set it true at FTS table creation for FTS5 incremental overwrites;
 creation, import, configuration updates, and existing-writer open apply it.
 Any FTS5 table with the setting disabled makes purge return
-`409 fts_purge_disabled`. Enabling it does not erase older index remnants;
-purge never optimizes the index. Connections set `journal_size_limit=0`.
+`409 fts_purge_disabled`. Enabling it on existing segments records possible
+older remnants and makes purge return `409 fts_residue`. Recreate each affected
+FTS table while enabled; export/import alone preserves the status.
+Purge never optimizes the index. Connections set `journal_size_limit=0`.
 With FTS overwrites enabled, maintenance commands are managed by rsql.
 SQL and stored triggers may use
 one literal `VALUES ('delete', ...)` command to synchronize external-content

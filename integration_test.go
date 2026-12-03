@@ -50,6 +50,28 @@ func TestGoClientFTSRetentionOptIn(t *testing.T) {
 	if err := db.Purge(ctx); err != nil {
 		t.Fatal(err)
 	}
+	config.FTSSecureDelete = false
+	if _, err := client.Admin().Namespaces.Update(ctx, "fts_retention", config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query.Exec(ctx, QueryStatement{SQL: `INSERT INTO search(body) VALUES('older content')`}); err != nil {
+		t.Fatal(err)
+	}
+	config.FTSSecureDelete = true
+	if _, err := client.Admin().Namespaces.Update(ctx, "fts_retention", config); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Purge(ctx); !errors.As(err, &api) || api.Code != "fts_residue" || api.Status != 409 {
+		t.Fatalf("late FTS opt-in: %v", err)
+	}
+	for _, query := range []string{`DROP TABLE search`, `CREATE VIRTUAL TABLE search USING fts5(body)`} {
+		if _, err := db.Query.Exec(ctx, QueryStatement{SQL: query}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Purge(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestGoClientFullAPI(t *testing.T) {

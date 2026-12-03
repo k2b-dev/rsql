@@ -97,7 +97,11 @@ func ftsLiteralDelete(tokens []ftsSQLToken, i, commandColumn int) bool {
 		} else if token.symbol(")") {
 			depth--
 			if depth == 0 {
-				return valid && (i+1 == len(tokens) || !tokens[i+1].symbol(","))
+				if !valid || i+1 == len(tokens) {
+					return valid
+				}
+				next := tokens[i+1]
+				return next.symbol(";") || next.keyword && (next.text == "end" || next.text == "returning")
 			}
 		} else if token.symbol(",") && depth == 1 {
 			column++

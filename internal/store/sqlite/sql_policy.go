@@ -309,13 +309,11 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn, protectFTS bool) (*sqlPo
 			p.managedSQL[o.name] = o.sql
 		}
 	}
-	if protectFTS {
-		kinds, err := tableKinds(ctx, conn)
-		if err != nil {
-			return nil, err
-		}
-		p.trackFTSTables(kinds)
+	kinds, err := tableKinds(ctx, conn)
+	if err != nil {
+		return nil, err
 	}
+	p.trackFTSTables(kinds)
 	return p, nil
 }
 
@@ -340,9 +338,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	if err != nil {
 		return p.sqlError(err)
 	}
-	if p.ftsSecureDelete {
-		p.trackFTSTables(kinds)
-	}
+	p.trackFTSTables(kinds)
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
@@ -363,9 +359,11 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot change structured schema definitions")
 		}
 		if typ == "trigger" && !managed {
-			if err := rejectFTSControlInserts(definition, p.ftsTables); p.ftsSecureDelete && err != nil {
-				rows.Close()
-				return err
+			if p.ftsSecureDelete {
+				if err := rejectFTSControlInserts(definition, p.ftsTables); err != nil {
+					rows.Close()
+					return err
+				}
 			}
 			triggers = append(triggers, [2]string{name, owner})
 		}

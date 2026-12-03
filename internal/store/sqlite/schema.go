@@ -817,6 +817,9 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 		if _, err := tx.Exec(vtab); err != nil {
 			return fmt.Errorf("create fts table: %w", err)
 		}
+		if _, err := tx.Exec(`DELETE FROM _meta WHERE entity_type='fts_residue_possible' AND entity_name=?`, name); err != nil {
+			return err
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), MaxSQLDuration)
 		defer cancel()
 		var secureDelete bool

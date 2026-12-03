@@ -163,7 +163,9 @@ tables and their shadow tables with `400`; write the FTS5 table through SQL. `DR
 through the structured schema API are unchanged and stay internal.
 
 rsql owns FTS5 maintenance configuration. Namespace `fts_secure_delete`
-defaults to `false`; enable it before retention writes for `secure-delete=1`.
+defaults to `false`; enable it before creating FTS tables for `secure-delete=1`.
+Enabling it on existing index segments records possible older remnants and
+makes purge return `409 fts_residue` until those FTS tables are recreated.
 With this setting enabled, SQL and stored triggers cannot write maintenance commands through the hidden
 table-name column. A single `INSERT ... VALUES ('delete', ...)` with a literal
 `'delete'` command remains available to synchronize external-content indexes.

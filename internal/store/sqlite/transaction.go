@@ -143,6 +143,7 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 	}
 	for i, st := range req.Statements {
 		statementCtx, cancel := context.WithTimeout(ctx, statementTimeout)
+		previousFTS := policy.ftsTables
 		policy.dml, policy.insert, policy.schema, policy.alter, policy.denied = false, false, false, false, false
 		result, e := executeSQLStatement(statementCtx, conn, policy, st, &budget)
 		if e == nil && policy.schema {
@@ -151,6 +152,9 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 				// Run fixed maintenance commands only after schema validation,
 				// then restore the policy before application SQL resumes.
 				e = setSQLAuthorizer(conn, nil)
+				if e == nil && policy.alter {
+					e = preserveFTSResidueOnRename(statementCtx, conn, previousFTS)
+				}
 				if e == nil {
 					e = ConfigureFTSSecureDelete(statementCtx, conn, cfg.FTSSecureDelete)
 				}
@@ -185,6 +189,16 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 	if err = ctx.Err(); err != nil {
 		return TransactionResult{}, nil, err
 	}
+	if cfg.FTSSecureDelete {
+		err = setSQLAuthorizer(conn, nil)
+		if err == nil {
+			err = CheckFTSSecureDelete(ctx, conn)
+		}
+		err = errors.Join(err, setSQLAuthorizer(conn, policy.authorize))
+		if err != nil {
+			return TransactionResult{}, nil, &StatementError{len(req.Statements) - 1, err}
+		}
+	}
 	if err = commitSQL(ctx, control); err != nil {
 		return TransactionResult{}, nil, &StatementError{len(req.Statements) - 1, err}
 	}
@@ -204,8 +218,10 @@ func commitSQL(ctx context.Context, control func(context.Context, string) error)
 }
 
 func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy, st TransactionStatement, budget *resultBudget) (StatementResult, error) {
-	if err := rejectFTSControlInserts(st.SQL, policy.ftsTables); policy.ftsSecureDelete && err != nil {
-		return StatementResult{}, err
+	if policy.ftsSecureDelete {
+		if err := rejectFTSControlInserts(st.SQL, policy.ftsTables); err != nil {
+			return StatementResult{}, err
+		}
 	}
 	if err := boundSQLResult(conn, st.SQL); err != nil {
 		return StatementResult{}, policy.sqlError(err)

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/k2b-dev/rsql/internal/domain"
 )
 
 type ftsConfigConnection interface {
@@ -14,25 +16,38 @@ type ftsConfigConnection interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// ConfigureFTSSecureDelete applies the namespace's FTS5 overwrite setting.
-// It touches only configuration, never the existing index segments. Call after
-// schema validation, outside the application SQL authorizer, with a deadline.
-// Existing tables persist the setting, so later opens perform no config writes.
-func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, enabled bool) error {
+func ftsTableNames(ctx context.Context, conn ftsConfigConnection) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_list WHERE schema='main' AND type='virtual'`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var names []string
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		names = append(names, name)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+
+// ConfigureFTSSecureDelete applies the namespace's FTS5 overwrite setting.
+// It records possibly retained entries before enabling an existing index, but
+// never rewrites segments. Call after schema validation, outside the application
+// SQL authorizer, with a deadline. Persisted settings avoid repeated writes.
+func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, enabled bool) error {
+	names, err := ftsTableNames(ctx, conn)
+	if err != nil {
+		return err
+	}
+	// SQL DDL calls this after each statement, including DROP TABLE. A later
+	// table reusing that name starts with a fresh index and no inherited marker.
+	if _, err := conn.ExecContext(ctx, `DELETE FROM _meta WHERE entity_type='fts_residue_possible' AND entity_name NOT IN (SELECT name FROM pragma_table_list WHERE schema='main' AND type='virtual')`); err != nil {
 		return err
 	}
 	if enabled {
@@ -76,12 +91,91 @@ func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, ena
 			return err
 		}
 		if current != want {
+			if enabled {
+				// Check segment blocks, not live rows: an empty or contentless
+				// index may still contain entries deleted before opt-in. IDs 1
+				// and 10 hold FTS5 averages and structure, not segment content.
+				var hasSegments bool
+				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quotedIdentifier(name+"_data")+` WHERE id>10)`).Scan(&hasSegments); err != nil {
+					return err
+				}
+				if hasSegments {
+					if _, err := conn.ExecContext(ctx, `INSERT INTO _meta(entity_type,entity_name,metadata_json) VALUES('fts_residue_possible',?, 'true') ON CONFLICT DO NOTHING`, name); err != nil {
+						return err
+					}
+				}
+			}
 			if err := setFTSSecureDelete(ctx, conn, name, enabled); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// CheckFTSSecureDelete verifies the protected namespace's commit invariant.
+// It deliberately does not repair configuration: an unexpected setting must
+// roll back the whole application transaction, including any earlier writes.
+func CheckFTSSecureDelete(ctx context.Context, conn ftsConfigConnection) error {
+	names, err := ftsTableNames(ctx, conn)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		var current int
+		err := conn.QueryRowContext(ctx, `SELECT v FROM `+quotedIdentifier(name+"_config")+` WHERE k='secure-delete'`).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if current != 1 {
+			return domain.NewError(domain.ErrSQLForbidden, 400, "FTS5 overwrite configuration must remain enabled in this namespace")
+		}
+	}
+	return nil
+}
+
+// CheckFTSResidue refuses to confirm erasure for indexes enabled after they
+// already contained segments. Dropped indexes no longer block finalization.
+func CheckFTSResidue(ctx context.Context, conn ftsConfigConnection) error {
+	var residue bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM _meta m JOIN pragma_table_list t ON t.schema='main' AND t.type='virtual' AND t.name=m.entity_name WHERE m.entity_type='fts_residue_possible')`).Scan(&residue); err != nil {
+		return err
+	}
+	if residue {
+		return domain.NewError(domain.ErrFTSResidue, 409, "FTS indexes enabled after containing data may retain older entries; recreate the affected FTS tables with fts_secure_delete enabled before confirming purge")
+	}
+	return nil
+}
+
+// ALTER TABLE renames FTS shadow tables without replacing their index segments.
+// Move the marker before ConfigureFTSSecureDelete removes dropped-table markers.
+func preserveFTSResidueOnRename(ctx context.Context, conn ftsConfigConnection, before map[string]bool) error {
+	names, err := ftsTableNames(ctx, conn)
+	if err != nil {
+		return err
+	}
+	after := make(map[string]bool, len(names))
+	var added, removed []string
+	for _, name := range names {
+		after[strings.ToLower(name)] = true
+		if !before[strings.ToLower(name)] {
+			added = append(added, name)
+		}
+	}
+	for name := range before {
+		if !after[name] {
+			removed = append(removed, name)
+		}
+	}
+	if len(added) == 0 && len(removed) == 0 {
+		return nil
+	}
+	// One framed ALTER statement can rename only one virtual table.
+	if len(added) != 1 || len(removed) != 1 {
+		return domain.NewError(domain.ErrSQLForbidden, 400, "FTS table rename could not preserve purge status")
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE _meta SET entity_name=? WHERE entity_type='fts_residue_possible' AND entity_name=? COLLATE NOCASE`, added[0], removed[0])
+	return err
 }
 
 func setFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, name string, enabled bool) error {

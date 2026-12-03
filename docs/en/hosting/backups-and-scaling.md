@@ -37,8 +37,8 @@ content with zeros. This is always enabled. Every connection also sets
 `journal_size_limit=0`, so rollback journals are truncated after commit,
 including `journal_mode=persist`.
 
-If the namespace uses FTS5, enable namespace `fts_secure_delete` before writing
-indexed content that must later be erased. This setting defaults to `false`:
+If the namespace uses FTS5, enable namespace `fts_secure_delete` when creating
+the namespace, before creating its FTS tables. This setting defaults to `false`:
 incremental FTS overwrites can substantially increase update and delete costs.
 With `true`, rsql sets FTS5 `secure-delete=1` at creation, import, configuration
 updates, and writer opening. Other namespaces keep FTS5's default write cost.
@@ -51,6 +51,15 @@ A namespace with any FTS5 table and `fts_secure_delete=false` returns
 `409 fts_purge_disabled`, even for an empty index. Purge cannot confirm FTS
 destruction in that configuration. Namespaces without FTS5 need no opt-in.
 For new retention databases, set `fts_secure_delete=true` when provisioning.
+
+If an existing FTS table contains index segments when this setting changes from
+false to true, rsql records that the table may retain older entries. Purge then
+returns `409 fts_residue`, even if the table has no live rows. Disabling and
+reenabling the setting, reopening the database, or exporting and importing it
+preserves this status. To recover, drop and recreate each affected FTS table
+while the setting is enabled, indexing only content that should remain. For a
+structured FTS index, delete and recreate the index through the schema API.
+A compact export alone does not remove historical FTS entries.
 
 After committing all deletions and removing application-owned copies, call:
 
@@ -89,7 +98,8 @@ lets an application batch a retention sweep without making every write wait
 for readers and a WAL truncation.
 
 The guarantee covers content deleted through rsql after this behavior is
-enabled. It does not erase existing backups, filesystem snapshots, live copies
+enabled, with the FTS opt-in set at table creation for FTS erasure proofs.
+It does not erase existing backups, filesystem snapshots, live copies
 in other rows or indexes, or residual content already present in an imported
 database. Applications must keep external-content FTS indexes synchronized
 with their source tables. SQLite file overwrites and WAL truncation do not

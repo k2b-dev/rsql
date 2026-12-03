@@ -104,12 +104,54 @@ func TestFTSSettingCannotBeDisabledByStoredTrigger(t *testing.T) {
 	}
 	cfg := sqlTestConfig()
 	cfg.FTSSecureDelete = true
-	for _, query := range []string{`INSERT INTO search(search,rank) VALUES('secure-delete',0)`, `CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('secure-delete',0); END`} {
+	for _, query := range []string{
+		`INSERT INTO search(search,rank) VALUES('secure-delete',0)`,
+		`CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('secure-delete',0); END`,
+		`INSERT INTO search(search,rank) VALUES('delete',0) UNION ALL SELECT 'secure-delete',0 LIMIT 1 OFFSET 1`,
+		`CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('delete',0) UNION ALL SELECT 'secure-delete',0 LIMIT 1 OFFSET 1; END`,
+	} {
 		_, _, err := ExecuteTransaction(context.Background(), path, cfg, TransactionRequest{Statements: []TransactionStatement{{SQL: query}}})
 		var e *domain.Error
 		if !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
 			t.Fatalf("FTS overwrite setting can be disabled: %v", err)
 		}
+	}
+}
+
+func TestFTSCommitInvariantRollsBackWrites(t *testing.T) {
+	for _, setting := range []string{
+		`INSERT INTO second(second,rank) VALUES('secure-delete',0)`,
+		`DELETE FROM second_config WHERE k='secure-delete'`,
+	} {
+		t.Run(setting, func(t *testing.T) {
+			db, path := openTestDB(t)
+			if err := runSQL(t, path,
+				`CREATE TABLE note(id INTEGER PRIMARY KEY, body TEXT, created_at TEXT, updated_at TEXT)`,
+				`CREATE VIRTUAL TABLE first USING fts5(body)`,
+				`CREATE VIRTUAL TABLE second USING fts5(body)`,
+			); err != nil {
+				t.Fatal(err)
+			}
+			if err := ConfigureFTSSecureDelete(context.Background(), db, true); err != nil {
+				t.Fatal(err)
+			}
+			// Bypass the application parser and authorizer deliberately. The
+			// commit check must independently detect any unprotected FTS table.
+			if _, err := db.Exec(setting); err != nil {
+				t.Fatal(err)
+			}
+			cfg := sqlTestConfig()
+			cfg.FTSSecureDelete = true
+			_, _, err := ExecuteTransaction(context.Background(), path, cfg, TransactionRequest{Statements: []TransactionStatement{{SQL: `INSERT INTO note(body) VALUES('must roll back')`}}})
+			var e *domain.Error
+			if !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+				t.Fatalf("unprotected FTS committed: %v", err)
+			}
+			var count int
+			if err := db.QueryRow(`SELECT count(*) FROM note`).Scan(&count); err != nil || count != 0 {
+				t.Fatalf("transaction was not rolled back: rows=%d, err=%v", count, err)
+			}
+		})
 	}
 }
 
@@ -136,14 +178,19 @@ func TestFTSExternalContentDeleteTriggerRemainsAllowed(t *testing.T) {
 }
 
 func TestExistingFTSTriggerCannotDisableOverwrites(t *testing.T) {
-	db, _ := openTestDB(t)
-	if _, err := db.Exec(`CREATE TABLE note(body TEXT); CREATE VIRTUAL TABLE search USING fts5(body);
-		CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('secure-delete',0); END`); err != nil {
-		t.Fatal(err)
-	}
-	var e *domain.Error
-	if err := ConfigureFTSSecureDelete(context.Background(), db, true); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
-		t.Fatalf("existing trigger can disable overwrites: %v", err)
+	for _, command := range []string{
+		`INSERT INTO search(search,rank) VALUES('secure-delete',0)`,
+		`INSERT INTO search(search,rank) VALUES('delete',0) UNION ALL SELECT 'secure-delete',0 LIMIT 1 OFFSET 1`,
+	} {
+		db, _ := openTestDB(t)
+		if _, err := db.Exec(`CREATE TABLE note(body TEXT); CREATE VIRTUAL TABLE search USING fts5(body);
+			CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN ` + command + `; END`); err != nil {
+			t.Fatal(err)
+		}
+		var e *domain.Error
+		if err := ConfigureFTSSecureDelete(context.Background(), db, true); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+			t.Fatalf("existing trigger can disable overwrites: %v", err)
+		}
 	}
 }
 

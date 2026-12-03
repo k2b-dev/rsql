@@ -86,10 +86,12 @@ the previous process; durable backups belong outside those directories.
 `POST /v1/:ns/purge` has no request body and returns `204` after the WAL and
 rollback journal are absent or empty. Namespace connections always use
 `secure_delete=ON` and `journal_size_limit=0`. Namespace `fts_secure_delete`
-defaults to false. Enable it before retention writes to set FTS5
+defaults to false. Enable it before creating FTS tables to set FTS5
 `secure-delete=1` at creation, import, configuration updates, and writer open.
 Purge returns `409 fts_purge_disabled` if FTS5 tables exist without this opt-in.
-Enabling it later does not erase older index remnants.
+Enabling it on existing index segments records possible older remnants and
+returns `409 fts_residue` until the affected FTS tables are recreated while
+enabled. Export/import alone preserves this status.
 Purge does not rebuild indexes. Commit retention deletions first,
 then retry `503 database_busy` or `408 sql_timeout` until purge succeeds.
 Read-only namespaces allow purge and retain their row-write restriction.

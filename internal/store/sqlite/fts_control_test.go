@@ -14,6 +14,10 @@ func TestFTSControlInsertBoundary(t *testing.T) {
 		`INSERT INTO search(search,rowid,body) VALUES('delete'||?,1,'a')`,
 		`INSERT INTO search(search,search,rank) VALUES('secure-delete','delete',0)`,
 		`INSERT INTO search(body,search,rowid) VALUES(")",'delete',1),('a','secure-delete',0)`,
+		`INSERT INTO search(search,rank) VALUES('delete',0) UNION ALL SELECT 'secure-delete',0 LIMIT 1 OFFSET 1`,
+		`INSERT INTO search(search,rank) VALUES('delete',0) ORDER BY 1`,
+		`INSERT INTO search(search,rank) VALUES('delete',0) LIMIT 1`,
+		`CREATE TRIGGER t AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('delete',0) UNION ALL SELECT 'secure-delete',0 LIMIT 1 OFFSET 1; END`,
 	} {
 		if err := rejectFTSControlInserts(query, tables); err == nil {
 			t.Errorf("accepted control command: %s", query)
@@ -24,6 +28,9 @@ func TestFTSControlInsertBoundary(t *testing.T) {
 		`INSERT INTO search VALUES('content')`,
 		`INSERT INTO search(search,rowid,body) VALUES('delete',1,?)`,
 		`INSERT INTO search(body,search,rowid) VALUES(upper(?),'delete',1)`,
+		`INSERT INTO search(search,rowid,body) VALUES('delete',1,?) RETURNING rowid`,
+		`INSERT INTO search(search,rowid,body) VALUES('delete',1,?);`,
+		`CREATE TRIGGER t AFTER DELETE ON note BEGIN INSERT INTO search(search,rowid,body) VALUES('delete',OLD.id,OLD.body) END`,
 		`CREATE TRIGGER t AFTER DELETE ON note BEGIN INSERT INTO search(search,rowid,body) VALUES('delete',OLD.id,OLD.body); END`,
 		`SELECT 'INSERT INTO search(search,rank) VALUES(''secure-delete'',0)'`,
 		`INSERT INTO settings(name,value) VALUES('secure-delete',0)`,

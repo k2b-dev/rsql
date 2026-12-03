@@ -127,8 +127,11 @@ Every namespace connection overwrites deleted B-tree content with
 `secure_delete=ON`. After a retention sweep, applications finalize deletions
 with `POST /v1/:ns/purge`, which drains WAL and rollback journals. FTS5 uses
 incremental `secure-delete=1` only with namespace `fts_secure_delete=true`
-(default false). Enable it before retention writes; purge refuses namespaces
+(default false). Enable it at FTS table creation; purge refuses namespaces
 containing FTS5 without it with `409 fts_purge_disabled`.
+Enabling it on existing segments records possible older entries and makes purge
+return `409 fts_residue` until the affected FTS tables are recreated while
+enabled. Export/import alone preserves that status.
 Read-only namespaces allow this maintenance. New exports and duplicates after
 a successful purge contain no destroyed content; previously created backups
 remain independent copies. See
