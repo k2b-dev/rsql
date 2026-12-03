@@ -49,4 +49,10 @@ func TestGoClientSQLTransaction(t *testing.T) {
 	if check["data"].([]any)[0].(map[string]any)["count"] != float64(1) {
 		t.Fatalf("rollback: %+v", check)
 	}
+	if _, err := db.Query.Exec(ctx, QueryStatement{SQL: `DELETE FROM records`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Purge(ctx); err != nil {
+		t.Fatalf("finalize deleted content: %v", err)
+	}
 }

@@ -5,7 +5,7 @@ section: API Reference
 order: 110
 description: Navigate the complete rsql control-plane and data-plane HTTP API.
 tags: [http, api, reference]
-updated: 2026-07-26
+updated: 2026-12-03
 ---
 
 # HTTP API
@@ -42,6 +42,7 @@ See [Namespace API](/en/reference/namespaces-api).
 | CSV | `/v1/{ns}/tables/{table}/export` |
 | Read-only SQL | `/v1/{ns}/query` |
 | SQL writes and transactions | `/v1/{ns}/query/exec`, `/v1/{ns}/query/transaction` |
+| Finalize deleted content | `POST /v1/{ns}/purge` |
 | SSE | `/v1/{ns}/subscribe` |
 | Changelog | `/v1/{ns}/changelog` |
 | Overview | `/v1/{ns}/overview` |
@@ -49,6 +50,9 @@ See [Namespace API](/en/reference/namespaces-api).
 See [Schema API](/en/reference/schema-api),
 [Rows API](/en/reference/rows-api), and
 [Query, events, and overview](/en/reference/query-events-api).
+
+After deleting content, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
+to remove old WAL frames and drain rollback journals after incremental overwrites.
 
 ## Error envelope
 

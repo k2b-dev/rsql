@@ -95,6 +95,39 @@ WAL and SHM bytes are reported but are not included in the hard page quota.
 - CSV import maps header fields to row payloads and uses normal row insertion.
 - Table CSV export streams RFC 4180 output and shares row filters.
 
+## Deleted content
+
+Every physical namespace connection uses `secure_delete=ON` to overwrite freed
+B-tree content on DELETE and UPDATE, including setting a value to NULL. After
+committing a retention sweep, call `POST /v1/:ns/purge` (Go `db.Purge(ctx)`,
+TypeScript `client.ns(name).purge()`). Namespace `fts_secure_delete` defaults to
+false. Set it true at FTS table creation for FTS5 incremental overwrites;
+creation, import, configuration updates, and existing-writer open apply it.
+Any FTS5 table with the setting disabled makes purge return
+`409 fts_purge_disabled`. Enabling it on existing segments records possible
+older remnants and makes purge return `409 fts_residue`. Recreate each affected
+FTS table while enabled; export/import alone preserves the status.
+Importing with destination `fts_secure_delete=true` marks all FTS tables with
+index segments, including genuine rsql exports. Recreate those tables after
+import before expecting purge `204`. If a table's native overwrite setting
+changes, purge also returns `409 fts_residue` and requires recreation.
+Purge never optimizes the index. Connections set `journal_size_limit=0`.
+With FTS overwrites enabled, maintenance commands are managed by rsql.
+SQL and stored triggers may use
+one literal `VALUES ('delete', ...)` command to synchronize external-content
+indexes; other hidden-column commands return `sql_forbidden`.
+Successful purge drains both WAL and rollback journals, including PERSIST and
+read-only namespaces. Retry busy or timed-out purges before confirming completion;
+the deletions remain committed.
+
+A subsequent export or duplicate uses `VACUUM INTO` and contains no destroyed
+content. Earlier exports, filesystem snapshots, live application copies, and
+residual content already present in an imported database remain outside this
+guarantee. External-content FTS indexes must follow their source-table writes.
+File overwrites do not control copies maintained by the storage device.
+Deleted rowids may remain as interior B-tree separator keys; do not use an
+INTEGER PRIMARY KEY itself as a business value that must be erased.
+
 ## Bound writes and atomic transactions (1.1+)
 
 Use `/query/exec` for a single bound statement and `/query/transaction` for an

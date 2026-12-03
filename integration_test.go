@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -15,6 +16,63 @@ import (
 	"github.com/k2b-dev/rsql/internal/observability"
 	"github.com/k2b-dev/rsql/internal/service"
 )
+
+func TestGoClientFTSRetentionOptIn(t *testing.T) {
+	client := integrationClient(t)
+	ctx := context.Background()
+	created, err := client.Admin().Namespaces.Create(ctx, NamespaceDefinition{Name: "fts_retention"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Config == nil || created.Config.FTSSecureDelete {
+		t.Fatalf("unexpected default: %+v", created.Config)
+	}
+	db, err := client.Database("fts_retention")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query.Exec(ctx, QueryStatement{SQL: `CREATE VIRTUAL TABLE search USING fts5(body)`}); err != nil {
+		t.Fatal(err)
+	}
+	var api *APIError
+	if err := db.Purge(ctx); !errors.As(err, &api) || api.Code != "fts_purge_disabled" {
+		t.Fatalf("FTS purge default: %v", err)
+	}
+	config := *created.Config
+	config.FTSSecureDelete = true
+	updated, err := client.Admin().Namespaces.Update(ctx, "fts_retention", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Config == nil || !updated.Config.FTSSecureDelete {
+		t.Fatal("FTS opt-in lost")
+	}
+	if err := db.Purge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	config.FTSSecureDelete = false
+	if _, err := client.Admin().Namespaces.Update(ctx, "fts_retention", config); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Query.Exec(ctx, QueryStatement{SQL: `INSERT INTO search(body) VALUES('older content')`}); err != nil {
+		t.Fatal(err)
+	}
+	config.FTSSecureDelete = true
+	if _, err := client.Admin().Namespaces.Update(ctx, "fts_retention", config); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Purge(ctx); !errors.As(err, &api) || api.Code != "fts_residue" || api.Status != 409 {
+		t.Fatalf("late FTS opt-in: %v", err)
+	}
+	for _, query := range []string{`DROP TABLE search`, `CREATE VIRTUAL TABLE search USING fts5(body)`} {
+		if _, err := db.Query.Exec(ctx, QueryStatement{SQL: query}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Purge(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestGoClientFullAPI(t *testing.T) {
 	client := integrationClient(t)

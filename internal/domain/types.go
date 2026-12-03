@@ -7,13 +7,14 @@ import "encoding/json"
 // ForeignKeys is *bool so that callers can distinguish "not provided"
 // (apply the default) from "provided as false" (explicitly disable).
 type NamespaceConfig struct {
-	JournalMode  string `json:"journal_mode"`
-	Synchronous  string `json:"synchronous"`
-	BusyTimeout  int    `json:"busy_timeout"`
-	MaxDBSize    int64  `json:"max_db_size"`
-	QueryTimeout int    `json:"query_timeout"`
-	ForeignKeys  *bool  `json:"foreign_keys,omitempty"`
-	ReadOnly     bool   `json:"read_only"`
+	JournalMode     string `json:"journal_mode"`
+	Synchronous     string `json:"synchronous"`
+	BusyTimeout     int    `json:"busy_timeout"`
+	MaxDBSize       int64  `json:"max_db_size"`
+	QueryTimeout    int    `json:"query_timeout"`
+	ForeignKeys     *bool  `json:"foreign_keys,omitempty"`
+	ReadOnly        bool   `json:"read_only"`
+	FTSSecureDelete bool   `json:"fts_secure_delete"`
 }
 
 // BoolPtr returns a pointer to b. Convenience helper for constructing

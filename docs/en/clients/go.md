@@ -5,7 +5,7 @@ section: Clients
 order: 60
 description: Use the concurrency-safe Go client for administration, data operations, streaming, and gateways.
 tags: [go, client, streaming]
-updated: 2026-07-27
+updated: 2026-12-03
 ---
 
 # Go Client
@@ -39,6 +39,11 @@ defer client.CloseIdleConnections()
 
 `BaseURL` must be an HTTP or HTTPS origin. Set request deadlines through the
 operation context or a custom `http.Client`.
+
+After committing a retention deletion, call `db.Purge(ctx)` on the bound
+database. Success finalizes overwrites in the database and WAL; retry
+`database_busy` or `sql_timeout` before confirming completion. See
+[Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content).
 
 ## Provision through the admin API
 

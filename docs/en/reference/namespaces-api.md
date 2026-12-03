@@ -39,6 +39,15 @@ Returns `201` with the namespace record. Omitted creation settings default to
 WAL with `synchronous=full`, a 5000 ms busy timeout, a 10000 ms query timeout,
 foreign keys enabled, no quota, and read-write mode.
 
+`fts_secure_delete` defaults to `false`. Set it to `true` before creating FTS5
+tables if deleted index content must be overwritten.
+Go exposes `NamespaceConfig.FTSSecureDelete`; TypeScript exposes
+`config.fts_secure_delete`. It increases FTS update/delete costs. Purge refuses
+namespaces containing FTS5 while the setting is disabled. Enabling it on an
+index with existing segments makes purge return `409 fts_residue` until that
+FTS table is recreated with the setting enabled. See
+[Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content).
+
 Namespace names must match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
 
 ## List and get
@@ -192,3 +201,9 @@ view that reads internal data, or an unsupported virtual table, rejects the
 import with `400` (`validation_failed` or `sql_forbidden`); the namespace keeps
 its current database. The namespace configuration, including quota and
 `read_only`, always comes from rsql, never from the file.
+
+When the destination has `fts_secure_delete=true`, every imported FTS table
+with index segments requires recreation before purge can return `204`.
+This applies even to genuine rsql exports and files claiming that FTS
+overwrites were enabled. Until recreation, purge returns `409 fts_residue`.
+See [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content).

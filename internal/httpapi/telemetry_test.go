@@ -15,6 +15,7 @@ func TestClassifyNamespaceRequest(t *testing.T) {
 		ok        bool
 	}{
 		{http.MethodGet, "/v1/tenant/overview", "tenant", "overview.get", true},
+		{http.MethodPost, "/v1/tenant/purge", "tenant", "storage.purge", true},
 		{http.MethodPost, "/v1/tenant/query", "tenant", "query.run", true},
 		{http.MethodGet, "/v1/tenant/tables/users/rows/42", "tenant", "rows.get", true},
 		{http.MethodPatch, "/v1/tenant/tables/users/rows", "tenant", "rows.bulk_update", true},

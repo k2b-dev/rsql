@@ -26,6 +26,15 @@ func (d *DatabaseClient) Namespace() string {
 	return d.namespace
 }
 
+// Purge drains the WAL and rollback journal after committed deletions, including
+// on read-only namespaces. Retry database_busy or sql_timeout before confirming
+// completion. Namespaces with FTS5 require FTSSecureDelete at table creation.
+// Disabled FTS overwrites return fts_purge_disabled (409); enabling them on
+// existing index segments returns fts_residue (409) until the index is recreated.
+func (d *DatabaseClient) Purge(ctx context.Context) error {
+	return d.client.doJSON(ctx, http.MethodPost, d.path("/purge"), nil, nil, nil, nil)
+}
+
 // Table binds operations to one table.
 func (d *DatabaseClient) Table(name string) (*TableClient, error) {
 	if err := validateIdentifier("table", name); err != nil {

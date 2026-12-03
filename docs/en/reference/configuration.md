@@ -5,7 +5,7 @@ section: Operations
 order: 170
 description: Configure rsql through Cobra flags, environment variables, and dotenv files.
 tags: [configuration, cobra, viper]
-updated: 2026-12-01
+updated: 2026-12-03
 ---
 
 # Configuration
@@ -76,7 +76,7 @@ The token is redacted in output.
 
 Server configuration controls the process. Each namespace separately stores
 `journal_mode`, `synchronous`, `busy_timeout`, `max_db_size`, `query_timeout`,
-`foreign_keys`, and `read_only`. Manage those through the
+`foreign_keys`, `read_only`, and `fts_secure_delete`. Manage those through the
 [Namespace API](/en/reference/namespaces-api).
 
 Namespace `journal_mode` accepts SQLite's `delete`, `truncate`, `persist`,
@@ -85,3 +85,20 @@ connections run in SQLite's defensive mode, which does not support `off`; a new
 configuration with `off` is rejected, and a namespace that stored `off` earlier
 keeps its current journal mode. Unknown modes are rejected before storing
 configuration.
+
+Every namespace connection also uses `secure_delete=ON`. This cannot be
+disabled through namespace configuration or SQL. `journal_size_limit=0` empties
+rollback journals after commit. Namespace `fts_secure_delete` defaults to
+`false`; enable it before creating FTS tables to set FTS5 `secure-delete=1`.
+It applies to creation, import, configuration updates, and existing writers.
+FTS update/delete costs can increase substantially. Purge returns
+`409 fts_purge_disabled` if any FTS5 table exists with this setting disabled.
+Enabling it on a table with existing index segments records possible older
+remnants and makes purge return `409 fts_residue` until the affected FTS table
+is dropped and recreated with the setting enabled. Export/import preserves
+this status; a compact export alone does not clean those entries. Importing
+into a namespace with this setting enabled marks every FTS table containing
+index segments, including tables from genuine rsql exports. Recreate those
+tables before expecting purge to return `204`. After
+committing retention deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
+to drain the WAL and any remaining rollback journal.

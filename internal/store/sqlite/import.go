@@ -18,7 +18,7 @@ import (
 // schema is read.
 func OpenImportedDatabase(path string) (*sql.DB, error) {
 	file := &url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite", file.String()+"?_defensive=true&_pragma=trusted_schema(OFF)&_pragma=busy_timeout(1000)")
+	db, err := sql.Open("sqlite", file.String()+"?_defensive=true&_pragma=secure_delete(ON)&_pragma=journal_size_limit(0)&_pragma=trusted_schema(OFF)&_pragma=busy_timeout(1000)")
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +241,7 @@ func replayDefinitions(ctx context.Context, definitions []string) error {
 		return err
 	}
 	defer conn.Close()
-	policy, err := loadSQLPolicy(ctx, conn)
+	policy, err := loadSQLPolicy(ctx, conn, false)
 	if err != nil {
 		return err
 	}

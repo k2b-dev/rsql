@@ -35,6 +35,9 @@ rows, err := table.Rows.List(ctx, map[string][]string{"status": {"eq.active"}})
 `DatabaseClient` exposes overview, query, changelog, events, tables, and bound
 table modules. Calls accept `context.Context`. `Client` is concurrency-safe.
 
+After committing retention deletions, call `db.Purge(ctx)` and retry
+`database_busy` or `sql_timeout` before confirming completion.
+
 Exports return `StreamResponse`; callers close `Body`. `EventStream` is a
 pull-based SSE iterator without hidden goroutines.
 
@@ -48,6 +51,7 @@ data-plane roots:
 - `/subscribe`
 - `/changelog`
 - `/overview`
+- `/purge`
 
 They reject control-plane and traversal paths, replace caller authorization
 with the private rsql token, copy an allowlist of request headers, strip
@@ -73,6 +77,9 @@ await client.ns("tenant_01").table<Contact>("contacts").rows.list();
 `client.namespaces` is the control plane. `client.ns(name)` returns immutable,
 hierarchical modules for tables, rows, indexes, schema, query, changelog,
 overview, and events.
+
+`await client.ns(name).purge()` returns `RsqlResult<void>`. Check `result.ok`;
+retry `database_busy` or `sql_timeout` before confirming a retention purge.
 
 `client.namespaces.list()` returns `{ data, next_cursor }`. Pass the cursor to
 the next call, or use `listAll()` explicitly when the entire fleet is needed.

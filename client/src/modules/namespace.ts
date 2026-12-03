@@ -25,6 +25,9 @@ export const createNamespaceModule = (http: HttpClient, namespace: string): Name
 
   return {
     name: namespace,
+    purge() {
+      return http.empty(`${base}/purge`, { method: "POST" });
+    },
     tables: {
       list() {
         return http.json(`${base}/tables`);

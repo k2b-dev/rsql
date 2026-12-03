@@ -16,7 +16,7 @@ func validateViewSQL(conn *sql.Conn, query string) error {
 	if err := validateSQLStatement(TransactionStatement{SQL: query, Mode: "query"}); err != nil {
 		return err
 	}
-	policy, err := loadSQLPolicy(context.Background(), conn)
+	policy, err := loadSQLPolicy(context.Background(), conn, false)
 	if err != nil {
 		return err
 	}

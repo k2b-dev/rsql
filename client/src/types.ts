@@ -15,6 +15,8 @@ export interface CreateRsqlClientOptions {
 }
 
 export interface NamespaceConfig {
+  /** Overwrite deleted FTS5 entries; default false. Enable before retention deletions. */
+  fts_secure_delete?: boolean;
   journal_mode: string;
   synchronous?: "full" | "normal";
   busy_timeout: number;
@@ -339,6 +341,8 @@ export interface TableModule<Row extends Record<string, unknown>> {
 
 export interface NamespaceModule {
   readonly name: string;
+  /** Finalize committed deletions; retry database_busy or sql_timeout. FTS may return 409 fts_purge_disabled or fts_residue. */
+  purge(): Promise<RsqlResult<void>>;
   tables: TablesModule;
   table<Row extends Record<string, unknown> = Record<string, unknown>>(name: string): TableModule<Row>;
   query: {

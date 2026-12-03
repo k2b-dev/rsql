@@ -42,6 +42,9 @@ type NamespaceConfig struct {
 	QueryTimeout int    `json:"query_timeout"`
 	ForeignKeys  *bool  `json:"foreign_keys,omitempty"`
 	ReadOnly     bool   `json:"read_only,omitempty"`
+	// FTSSecureDelete overwrites deleted FTS5 entries. Enable before writing
+	// indexed content that must be erased; it increases FTS update/delete costs.
+	FTSSecureDelete bool `json:"fts_secure_delete,omitempty"`
 }
 
 // DefaultNamespaceConfig returns the server's standard namespace settings.

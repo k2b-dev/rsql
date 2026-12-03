@@ -3,6 +3,44 @@ import { createRsqlClient, type RsqlResult, type SSEEvent } from "../src";
 import { startServer, type RunningServer } from "./helpers/server";
 
 describe("rsql client e2e", () => {
+  test("FTS retention is a namespace opt-in", async () => {
+    await withServer(async (running) => {
+      const client = createRsqlClient({ url: running.url, token: running.token });
+      const created = await expectOk(client.namespaces.create({ name: "fts_retention" }));
+      expect(created.config?.fts_secure_delete).toBe(false);
+      const db = client.ns("fts_retention");
+      await expectOk(db.query.exec({ sql: "CREATE VIRTUAL TABLE search USING fts5(body)" }));
+      const refused = await db.purge();
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) {
+        expect(refused.status).toBe(409);
+        expect(refused.error.error).toBe("fts_purge_disabled");
+      }
+      const configured = await expectOk(client.namespaces.update("fts_retention", {
+        journal_mode: "wal", busy_timeout: 5000, query_timeout: 10000, fts_secure_delete: true,
+      }));
+      expect(configured.config?.fts_secure_delete).toBe(true);
+      await expectOk(db.query.exec({ sql: "INSERT INTO search(body) VALUES(?)", params: ["destroyedcontent"] }));
+      await expectOk(db.query.exec({ sql: "DELETE FROM search" }));
+      expect((await db.purge()).status).toBe(204);
+      await expectOk(client.namespaces.update("fts_retention", {
+        journal_mode: "wal", busy_timeout: 5000, query_timeout: 10000, fts_secure_delete: false,
+      }));
+      await expectOk(db.query.exec({ sql: "INSERT INTO search(body) VALUES(?)", params: ["oldercontent"] }));
+      await expectOk(client.namespaces.update("fts_retention", {
+        journal_mode: "wal", busy_timeout: 5000, query_timeout: 10000, fts_secure_delete: true,
+      }));
+      const residue = await db.purge();
+      expect(residue.ok).toBe(false);
+      if (!residue.ok) {
+        expect(residue.status).toBe(409);
+        expect(residue.error.error).toBe("fts_residue");
+      }
+      await expectOk(db.query.exec({ sql: "DROP TABLE search" }));
+      await expectOk(db.query.exec({ sql: "CREATE VIRTUAL TABLE search USING fts5(body)" }));
+      expect((await db.purge()).status).toBe(204);
+    });
+  });
   test("namespace + schema + row + query lifecycle", async () => {
     await withServer(async (running) => {
       const client = createRsqlClient({ url: running.url, token: running.token });
@@ -102,6 +140,8 @@ describe("rsql client e2e", () => {
       if (deleted && typeof deleted === "object" && "data" in deleted) {
         expect(deleted.data.length).toBeGreaterThan(0);
       }
+
+      await expectOk(workspace.purge());
 
       await expectOk(
         workspace.tables.create({

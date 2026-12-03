@@ -167,6 +167,17 @@ func (h *apiHandler) handleNamespaceScoped(w http.ResponseWriter, r *http.Reques
 	}
 	if len(parts) == 2 {
 		switch parts[1] {
+		case "purge":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			if err := h.service.Purge(r.Context(), ns); err != nil {
+				writeServiceError(w, err)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
 		case "query":
 			if r.Method != http.MethodPost {
 				methodNotAllowed(w)
@@ -911,6 +922,8 @@ func classifyNamespaceRequest(r *http.Request) (string, string, bool) {
 	namespace := parts[1]
 	resource := parts[2]
 	switch resource {
+	case "purge":
+		return namespace, "storage.purge", true
 	case "query":
 		if len(parts) == 4 && (parts[3] == "exec" || parts[3] == "transaction") {
 			return namespace, "query." + parts[3], true

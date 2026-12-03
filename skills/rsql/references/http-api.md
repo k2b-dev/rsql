@@ -81,6 +81,32 @@ backoff. Lifecycle `408` messages identify deletion or import rather than a
 SQL statement. Startup removes known duplicate/import/export staging files left by
 the previous process; durable backups belong outside those directories.
 
+## Purge deleted content
+
+`POST /v1/:ns/purge` has no request body and returns `204` after the WAL and
+rollback journal are absent or empty. Namespace connections always use
+`secure_delete=ON` and `journal_size_limit=0`. Namespace `fts_secure_delete`
+defaults to false. Enable it before creating FTS tables to set FTS5
+`secure-delete=1` at creation, import, configuration updates, and writer open.
+Purge returns `409 fts_purge_disabled` if FTS5 tables exist without this opt-in.
+Enabling it on existing index segments records possible older remnants and
+returns `409 fts_residue` until the affected FTS tables are recreated while
+enabled. Export/import alone preserves this status.
+Importing into a namespace with `fts_secure_delete=true` marks every FTS table
+with index segments, even from a genuine rsql export; recreate those tables
+before purge can return `204`. A changed native overwrite setting also returns
+`409 fts_residue`.
+Purge does not rebuild indexes. Commit retention deletions first,
+then retry `503 database_busy` or `408 sql_timeout` until purge succeeds.
+Read-only namespaces allow purge and retain their row-write restriction.
+`SQLITE_FULL` during initial FTS configuration returns `507 quota_exceeded`;
+check namespace quota and free disk space. Purge shares writer admission and
+uses `query_timeout` (default 10 seconds), capped at 30 seconds including
+admission. It requires the server token and gateway authorization for the
+bound namespace. Earlier deletions remain committed if purge fails. Checkpoint
+busy waits are capped at one second or remaining request time; original
+connection settings are restored before reuse.
+
 ## Schema and indexes
 
 | Method | Path | Success |
