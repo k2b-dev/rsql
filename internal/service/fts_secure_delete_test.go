@@ -340,3 +340,25 @@ func TestFTSStructuredRecreationClearsResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPurgeRechecksFTSOverwriteSetting(t *testing.T) {
+	svc := newTestService(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "protected", Config: domain.NamespaceConfig{FTSSecureDelete: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ExecSQL(context.Background(), "protected", sqlite.TransactionStatement{SQL: `CREATE VIRTUAL TABLE search USING fts5(body)`}); err != nil {
+		t.Fatal(err)
+	}
+	// Bypass the tenant SQL guards deliberately, on the already-open writer.
+	// Purge must independently verify its prerequisite before claiming success.
+	if err := svc.WithNamespaceWrite("protected", func(db *sql.DB) error {
+		_, err := db.Exec(`INSERT INTO search(search,rank) VALUES('secure-delete',0)`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var e *domain.Error
+	if err := svc.Purge(context.Background(), "protected"); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+		t.Fatalf("purge accepted unprotected FTS: %v", err)
+	}
+}

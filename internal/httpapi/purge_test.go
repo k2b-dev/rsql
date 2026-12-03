@@ -68,3 +68,63 @@ func TestPurgeHTTPAuthorizationMethodsAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestFTSSchemaAPICannotRetargetControlTriggers(t *testing.T) {
+	h, svc := newAPIForTest(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "protected", Config: domain.NamespaceConfig{FTSSecureDelete: true}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)`,
+		`CREATE TABLE switches(id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE foo(foo TEXT, rank INTEGER)`,
+		`CREATE VIRTUAL TABLE search USING fts5(body)`,
+		`CREATE TRIGGER disable_overwrites AFTER INSERT ON switches BEGIN INSERT INTO foo(foo,rank) VALUES('secure-delete',0); END`,
+		`CREATE TRIGGER enable_overwrites AFTER DELETE ON switches BEGIN INSERT INTO foo(foo,rank) VALUES('secure-delete',1); END`,
+	} {
+		mustStatus(t, doReq(t, h, "POST", "/v1/protected/query/exec", map[string]any{"sql": query}, nil), 200)
+	}
+	mustStatus(t, doReq(t, h, "DELETE", "/v1/protected/tables/foo", nil, nil), 204)
+	rec := doReq(t, h, "POST", "/v1/protected/tables/notes/indexes", map[string]any{"type": "fts", "name": "foo", "columns": []string{"body"}}, nil)
+	var result struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 400 || result.Error != "sql_forbidden" {
+		t.Fatalf("control triggers retargeted: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	// The failing DDL is atomic: no FTS table may be published under foo.
+	mustStatus(t, doReq(t, h, "GET", "/v1/protected/tables/foo", nil, nil), 404)
+	mustStatus(t, doReq(t, h, "POST", "/v1/protected/purge", nil, nil), 204)
+}
+
+func TestFTSResidueSurvivesSchemaAPIRename(t *testing.T) {
+	h, svc := newAPIForTest(t)
+	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`CREATE VIRTUAL TABLE search USING fts5(body)`,
+		`INSERT INTO search(body) VALUES('historic residue')`,
+		`DELETE FROM search`,
+	} {
+		mustStatus(t, doReq(t, h, "POST", "/v1/late/query/exec", map[string]any{"sql": query}, nil), 200)
+	}
+	cfg, err := svc.GetNamespaceConfig("late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FTSSecureDelete = true
+	if _, err := svc.UpdateNamespaceConfig("late", cfg); err != nil {
+		t.Fatal(err)
+	}
+	mustStatus(t, doReq(t, h, "PUT", "/v1/late/tables/search", map[string]any{"rename": "renamed"}, nil), 200)
+	// An unrelated DDL operation must not discard the renamed table's marker.
+	mustStatus(t, doReq(t, h, "POST", "/v1/late/query/exec", map[string]any{"sql": `CREATE TABLE notes(body TEXT)`}, nil), 200)
+	rec := doReq(t, h, "POST", "/v1/late/purge", nil, nil)
+	var result struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 409 || result.Error != "fts_residue" {
+		t.Fatalf("renamed residue accepted: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+}

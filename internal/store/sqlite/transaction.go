@@ -152,11 +152,11 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 				// Run fixed maintenance commands only after schema validation,
 				// then restore the policy before application SQL resumes.
 				e = setSQLAuthorizer(conn, nil)
-				if e == nil && policy.alter {
-					e = preserveFTSResidueOnRename(statementCtx, conn, previousFTS)
-				}
 				if e == nil {
-					e = ConfigureFTSSecureDelete(statementCtx, conn, cfg.FTSSecureDelete)
+					if !policy.alter {
+						previousFTS = nil
+					}
+					e = completeFTSSchemaChange(statementCtx, conn, previousFTS, cfg.FTSSecureDelete)
 				}
 				e = errors.Join(e, setSQLAuthorizer(conn, policy.authorize))
 			}

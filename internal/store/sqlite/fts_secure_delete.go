@@ -16,6 +16,20 @@ type ftsConfigConnection interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+// completeFTSSchemaChange is the post-DDL boundary shared by SQL and the
+// structured schema API. It runs in the DDL transaction, without the SQL
+// authorizer. A rename must carry its old FTS names so status moves before
+// dropped-table markers are removed. Configuration also rechecks stored
+// triggers against the new table kinds before the schema can commit.
+func completeFTSSchemaChange(ctx context.Context, conn ftsConfigConnection, before map[string]bool, enabled bool) error {
+	if before != nil {
+		if err := preserveFTSResidueOnRename(ctx, conn, before); err != nil {
+			return err
+		}
+	}
+	return ConfigureFTSSecureDelete(ctx, conn, enabled)
+}
+
 func ftsTableNames(ctx context.Context, conn ftsConfigConnection) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_list WHERE schema='main' AND type='virtual'`)
 	if err != nil {

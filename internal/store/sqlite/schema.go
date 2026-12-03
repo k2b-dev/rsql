@@ -267,6 +267,19 @@ func CreateTableOrView(db *sql.DB, req domain.TableCreateRequest) error {
 		return err
 	}
 
+	return commitSchemaChange(tx, nil)
+}
+
+func commitSchemaChange(tx *sql.Tx, before map[string]bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), MaxSQLDuration)
+	defer cancel()
+	var cfg domain.NamespaceConfig
+	if _, err := getMetaTx(tx, "namespace_config", "self", &cfg); err != nil {
+		return err
+	}
+	if err := completeFTSSchemaChange(ctx, tx, before, cfg.FTSSecureDelete); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -535,6 +548,17 @@ func UpdateTableOrView(db *sql.DB, name string, req domain.TableUpdateRequest) e
 		return fmt.Errorf("begin update table/view: %w", err)
 	}
 	defer tx.Rollback()
+	var previousFTS map[string]bool
+	if req.Rename != "" {
+		names, err := ftsTableNames(context.Background(), tx)
+		if err != nil {
+			return err
+		}
+		previousFTS = make(map[string]bool, len(names))
+		for _, name := range names {
+			previousFTS[strings.ToLower(name)] = true
+		}
+	}
 
 	if typ == "view" {
 		// Views support either an SQL replacement, a rename, or both.
@@ -602,7 +626,7 @@ func UpdateTableOrView(db *sql.DB, name string, req domain.TableUpdateRequest) e
 		if err := appendSchemaLogTx(tx, "update_view", viewName, req, req.Meta); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return commitSchemaChange(tx, previousFTS)
 	}
 
 	// Load the persisted schema once; we keep it in sync with every column
@@ -713,7 +737,7 @@ func UpdateTableOrView(db *sql.DB, name string, req domain.TableUpdateRequest) e
 		return err
 	}
 
-	return tx.Commit()
+	return commitSchemaChange(tx, previousFTS)
 }
 
 // DeleteTableOrView drops an object and its metadata.
@@ -747,7 +771,7 @@ func DeleteTableOrView(db *sql.DB, name string, meta json.RawMessage) error {
 		return err
 	}
 
-	return tx.Commit()
+	return commitSchemaChange(tx, nil)
 }
 
 // CreateIndex creates index, unique index, or FTS index.
@@ -845,7 +869,7 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 		return err
 	}
 
-	return tx.Commit()
+	return commitSchemaChange(tx, nil)
 }
 
 // ftsIndexSQL returns the FTS5 table and its insert, delete and update
@@ -922,7 +946,7 @@ func DeleteIndex(db *sql.DB, table, idx string, meta json.RawMessage) error {
 	if err := appendSchemaLogTx(tx, "delete_index", table, map[string]any{"index": idx}, meta); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commitSchemaChange(tx, nil)
 }
 
 func extractSourceTables(sqlText string) []string {

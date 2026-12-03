@@ -194,6 +194,40 @@ func TestExistingFTSTriggerCannotDisableOverwrites(t *testing.T) {
 	}
 }
 
+func TestFTSSchemaAPIDropClearsResidueMarker(t *testing.T) {
+	for _, operation := range []string{"table", "index"} {
+		t.Run(operation, func(t *testing.T) {
+			db, _ := openTestDB(t)
+			if err := CreateTableOrView(db, domain.TableCreateRequest{Type: "table", Name: "notes", Columns: []domain.ColumnDefinition{{Name: "body", Type: "text"}}}); err != nil {
+				t.Fatal(err)
+			}
+			name := "_fts_notes"
+			if operation == "table" {
+				name = "search"
+			}
+			if err := CreateIndex(db, "notes", domain.IndexCreateRequest{Type: "fts", Name: name, Columns: []string{"body"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO _meta(entity_type,entity_name,metadata_json) VALUES('fts_residue_possible',?,'true')`, name); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if operation == "table" {
+				err = DeleteTableOrView(db, name, nil)
+			} else {
+				err = DeleteIndex(db, "notes", name, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var markers int
+			if err := db.QueryRow(`SELECT count(*) FROM _meta WHERE entity_type='fts_residue_possible'`).Scan(&markers); err != nil || markers != 0 {
+				t.Fatalf("drop left stale markers: %d (%v)", markers, err)
+			}
+		})
+	}
+}
+
 // A virtual table that reached the schema with unusual formatting is still
 // recognised by PRAGMA table_list and must pass the FTS5 checks; until it is
 // removed, schema changes in the namespace are refused.

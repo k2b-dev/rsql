@@ -34,6 +34,11 @@ func (s *Service) Purge(ctx context.Context, ns string) error {
 				return domain.NewError(domain.ErrFTSPurgeDisabled, 409, "FTS purge requires namespace fts_secure_delete enabled before deleting indexed content; enabling it later does not erase older index entries")
 			}
 		}
+		if cfg.FTSSecureDelete {
+			if err := sqlite.CheckFTSSecureDelete(ctx, db); err != nil {
+				return err
+			}
+		}
 		if err := sqlite.CheckFTSResidue(ctx, db); err != nil {
 			return err
 		}
