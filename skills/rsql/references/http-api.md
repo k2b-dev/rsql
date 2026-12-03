@@ -83,14 +83,20 @@ the previous process; durable backups belong outside those directories.
 
 ## Purge deleted content
 
-`POST /v1/:ns/purge` has no request body and returns `204` after obsolete FTS5
-entries have been merged away and the WAL has been truncated. All namespace
-connections always use `secure_delete=ON`. Commit retention deletions first,
+`POST /v1/:ns/purge` has no request body and returns `204` after the WAL and
+rollback journal are absent or empty. Namespace connections always use
+`secure_delete=ON` and `journal_size_limit=0`; FTS5 tables use incremental
+`secure-delete=1`, enabled at creation, import, and existing-writer open.
+Purge does not rebuild indexes. Commit retention deletions first,
 then retry `503 database_busy` or `408 sql_timeout` until purge succeeds.
-Read-only namespaces return `405 read_only`. Purge shares writer admission and
+Read-only namespaces allow purge and retain their row-write restriction.
+`SQLITE_FULL` during initial FTS configuration returns `507 quota_exceeded`;
+check namespace quota and free disk space. Purge shares writer admission and
 uses `query_timeout` (default 10 seconds), capped at 30 seconds including
 admission. It requires the server token and gateway authorization for the
-bound namespace. Earlier deletions remain committed if purge fails.
+bound namespace. Earlier deletions remain committed if purge fails. Checkpoint
+busy waits are capped at one second or remaining request time; original
+connection settings are restored before reuse.
 
 ## Schema and indexes
 

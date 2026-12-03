@@ -100,8 +100,14 @@ WAL and SHM bytes are reported but are not included in the hard page quota.
 Every physical namespace connection uses `secure_delete=ON` to overwrite freed
 B-tree content on DELETE and UPDATE, including setting a value to NULL. After
 committing a retention sweep, call `POST /v1/:ns/purge` (Go `db.Purge(ctx)`,
-TypeScript `client.ns(name).purge()`). Success merges obsolete FTS5 segments and
-truncates the WAL. Retry busy or timed-out purges before confirming completion;
+TypeScript `client.ns(name).purge()`). FTS5 tables use `secure-delete=1` for
+incremental overwrites, enabled on creation, import, and existing-writer open;
+purge never optimizes the index. Connections set `journal_size_limit=0`.
+FTS maintenance commands are managed by rsql. SQL and stored triggers may use
+one literal `VALUES ('delete', ...)` command to synchronize external-content
+indexes; other hidden-column commands return `sql_forbidden`.
+Successful purge drains both WAL and rollback journals, including PERSIST and
+read-only namespaces. Retry busy or timed-out purges before confirming completion;
 the deletions remain committed.
 
 A subsequent export or duplicate uses `VACUUM INTO` and contains no destroyed
@@ -109,6 +115,8 @@ content. Earlier exports, filesystem snapshots, live application copies, and
 residual content already present in an imported database remain outside this
 guarantee. External-content FTS indexes must follow their source-table writes.
 File overwrites do not control copies maintained by the storage device.
+Deleted rowids may remain as interior B-tree separator keys; do not use an
+INTEGER PRIMARY KEY itself as a business value that must be erased.
 
 ## Bound writes and atomic transactions (1.1+)
 

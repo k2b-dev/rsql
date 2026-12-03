@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 
-	"github.com/k2b-dev/rsql/internal/domain"
 	"github.com/k2b-dev/rsql/internal/store/sqlite"
 )
 
@@ -22,9 +21,6 @@ func (s *Service) Purge(ctx context.Context, ns string) error {
 		cfg := defaultNamespaceConfig()
 		if _, err := sqlite.GetMeta(db, "namespace_config", "self", &cfg); err != nil {
 			return err
-		}
-		if cfg.ReadOnly {
-			return domain.NewError(domain.ErrReadOnly, 405, "namespace is read-only")
 		}
 		ctx, cancel := context.WithTimeout(ctx, statementTimeout(cfg.QueryTimeout))
 		defer cancel()

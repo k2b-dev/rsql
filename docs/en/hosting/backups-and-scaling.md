@@ -33,8 +33,19 @@ taken before the purge remain independent copies.
 
 Every namespace connection uses `PRAGMA secure_delete = ON`: deleting a row or
 replacing a value, including setting it to `NULL`, overwrites its freed B-tree
-content with zeros. This is always enabled. Old versions can remain in the WAL
-until a checkpoint, and FTS5 can retain deleted terms in obsolete segments.
+content with zeros. This is always enabled. Every connection also sets
+`journal_size_limit=0`, so rollback journals are truncated after commit,
+including `journal_mode=persist`.
+
+FTS5 tables use their own `secure-delete=1` setting. rsql enables it when
+creating or importing a table and upgrades existing tables when opening the
+namespace writer. The persisted setting removes deleted index entries during
+the deletion itself; purge does not rebuild or optimize the index. Initial
+enablement reads and updates configuration under a deadline, without rewriting
+historical segments. Old page images can remain in the WAL until finalization.
+External tools reading these FTS5 indexes require SQLite 3.42 or newer.
+Incremental overwrites can substantially increase FTS5 update and delete costs;
+measure retention batches against your application's indexed text.
 
 After committing all deletions and removing application-owned copies, call:
 
@@ -43,17 +54,26 @@ POST /v1/tenant_01/purge
 Authorization: Bearer <server-token>
 ```
 
-The request has no body. A `204` response confirms that obsolete FTS5 entries
-have been merged away and `wal_checkpoint(TRUNCATE)` has completed: destroyed
-content is absent from the active database and WAL files. Live rows and index
-entries are preserved. Repeating the request is safe.
+The request has no body. A `204` response confirms that
+`wal_checkpoint(TRUNCATE)` has completed and both the WAL and rollback journal
+are absent or empty: destroyed content is absent from the active database and
+its journals. Purge also drains a PERSIST journal left by an older connection.
+Live rows and index entries are preserved. Repeating the request is safe.
 
 Purge shares the namespace writer slot with row and SQL writes. It uses the
 namespace `query_timeout` (10 seconds by default), with a 30-second ceiling
 including admission. An active reader can pin old WAL frames; `503
 database_busy` or `408 sql_timeout` means completion has not been confirmed.
+The checkpoint busy-handler waits at most one second or the remaining request
+time, whichever is shorter; the connection's original timeout is restored.
 Retry with bounded backoff after readers finish. The earlier deletions stay
-committed even if purge fails. Read-only namespaces return `405 read_only`.
+committed even if purge fails. Purge is allowed on read-only namespaces; their
+row-write restriction is restored before the connection is reused.
+
+If the initial FTS5 configuration upgrade encounters `SQLITE_FULL`, the API
+returns `507 quota_exceeded`. Check both the namespace page quota and available
+disk space before retrying.
+
 Purge requires the server bearer token; tenant gateways must authorize it for
 the bound namespace.
 
@@ -69,6 +89,8 @@ in other rows or indexes, or residual content already present in an imported
 database. Applications must keep external-content FTS indexes synchronized
 with their source tables. SQLite file overwrites and WAL truncation do not
 control physical storage copies maintained by the filesystem or device.
+Deleted rowids can remain as separator keys in interior B-tree pages; avoid
+using an `INTEGER PRIMARY KEY` itself as a business value that must be erased.
 
 ## Restore
 

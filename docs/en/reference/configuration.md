@@ -87,6 +87,8 @@ keeps its current journal mode. Unknown modes are rejected before storing
 configuration.
 
 Every namespace connection also uses `secure_delete=ON`. This cannot be
-disabled through namespace configuration or SQL. After committing retention
-deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
-to finalize the deletion in FTS5 indexes and the WAL.
+disabled through namespace configuration or SQL. `journal_size_limit=0` empties
+rollback journals after commit. FTS5 tables use their own `secure-delete=1`
+setting, enabled on creation, import, and opening an existing writer. After
+committing retention deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
+to drain the WAL and any remaining rollback journal.

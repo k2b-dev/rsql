@@ -16,12 +16,18 @@ import (
 )
 
 func TestPurgeOverwritesDeletedContentAndExports(t *testing.T) {
+	for _, mode := range []string{"wal", "persist", "delete", "truncate", "memory"} {
+		t.Run(mode, func(t *testing.T) { testPurgeOverwritesDeletedContentAndExports(t, mode) })
+	}
+}
+
+func testPurgeOverwritesDeletedContentAndExports(t *testing.T, mode string) {
 	for _, api := range []string{"rows", "sql"} {
 		for _, mutation := range []string{"delete", "null"} {
 			t.Run(api+"/"+mutation, func(t *testing.T) {
 				svc := newTestService(t)
 				const ns = "purged"
-				if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: ns}); err != nil {
+				if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: ns, Config: domain.NamespaceConfig{JournalMode: mode}}); err != nil {
 					t.Fatal(err)
 				}
 				exec := func(q string, params ...any) {
@@ -51,6 +57,21 @@ func TestPurgeOverwritesDeletedContentAndExports(t *testing.T) {
 				if err != nil || !bytes.Contains(initial, []byte(pattern)) {
 					t.Fatalf("fixture did not persist its pattern: %v", err)
 				}
+				if mode == "wal" {
+					// Put a fresh copy in committed WAL frames after the initial
+					// checkpoint. The later deletion must leave these older frames
+					// present until purge; testing an empty WAL would miss regressions.
+					if api == "sql" {
+						exec(`UPDATE notes SET body='temporary', large='temporary' WHERE id=1`)
+						exec(`UPDATE notes SET body=?, large=? WHERE id=1`, pattern, strings.Repeat(pattern, 1024))
+					} else {
+						for _, values := range []map[string]any{{"body": "temporary", "large": "temporary"}, {"body": pattern, "large": strings.Repeat(pattern, 1024)}} {
+							if _, err := svc.UpdateRow(ns, "notes", 1, values, "", nil); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
 				if api == "sql" {
 					if mutation == "delete" {
 						exec(`DELETE FROM notes WHERE id=1`)
@@ -64,12 +85,18 @@ func TestPurgeOverwritesDeletedContentAndExports(t *testing.T) {
 				} else if _, err := svc.UpdateRow(ns, "notes", 1, map[string]any{"body": nil, "large": nil}, "", nil); err != nil {
 					t.Fatal(err)
 				}
+				if mode == "wal" {
+					wal, err := os.ReadFile(path + "-wal")
+					if err != nil || !bytes.Contains(wal, []byte(pattern)) {
+						t.Fatalf("fixture has no old pattern in WAL before purge: %v", err)
+					}
+				}
 				if err := svc.Purge(context.Background(), ns); err != nil {
 					t.Fatal(err)
 				}
-				for _, suffix := range []string{"", "-wal"} {
+				for _, suffix := range []string{"", "-wal", "-journal"} {
 					content, err := os.ReadFile(path + suffix)
-					if errors.Is(err, os.ErrNotExist) && suffix == "-wal" {
+					if errors.Is(err, os.ErrNotExist) && suffix != "" {
 						continue
 					}
 					if err != nil {
@@ -78,8 +105,8 @@ func TestPurgeOverwritesDeletedContentAndExports(t *testing.T) {
 					if bytes.Contains(content, []byte(pattern)) {
 						t.Errorf("deleted pattern remains in database%s", suffix)
 					}
-					if suffix == "-wal" && len(content) != 0 {
-						t.Errorf("WAL not truncated: %d bytes", len(content))
+					if suffix != "" && len(content) != 0 {
+						t.Errorf("journal %s not truncated: %d bytes", suffix, len(content))
 					}
 				}
 				export, err := svc.ExportNamespace(ns)
@@ -102,14 +129,14 @@ func TestPurgeOverwritesDeletedContentAndExports(t *testing.T) {
 	}
 }
 
-func TestPurgeHonorsReadOnlyAndWriterCancellation(t *testing.T) {
+func TestPurgeAllowsReadOnlyAndHonorsWriterCancellation(t *testing.T) {
 	svc := newTestService(t)
 	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "readonly", Config: domain.NamespaceConfig{ReadOnly: true}}); err != nil {
 		t.Fatal(err)
 	}
 	var e *domain.Error
-	if err := svc.Purge(context.Background(), "readonly"); !errors.As(err, &e) || e.Code != domain.ErrReadOnly {
-		t.Fatalf("read-only namespace: %v", err)
+	if err := svc.Purge(context.Background(), "readonly"); err != nil {
+		t.Fatalf("read-only namespace maintenance: %v", err)
 	}
 	if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "waiting"}); err != nil {
 		t.Fatal(err)

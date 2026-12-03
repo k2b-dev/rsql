@@ -817,6 +817,11 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 		if _, err := tx.Exec(vtab); err != nil {
 			return fmt.Errorf("create fts table: %w", err)
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), MaxSQLDuration)
+		defer cancel()
+		if err := enableFTSSecureDelete(ctx, tx, name); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO ` + quotedIdentifier(name) + ` (rowid, ` + colList + `) SELECT id, ` + colList + ` FROM ` + quotedIdentifier(table)); err != nil {
 			return fmt.Errorf("seed fts table: %w", err)
 		}

@@ -52,7 +52,7 @@ See [Schema API](/en/reference/schema-api),
 [Query, events, and overview](/en/reference/query-events-api).
 
 After deleting content, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
-to overwrite obsolete index entries and remove old WAL frames.
+to remove old WAL frames and drain rollback journals after incremental overwrites.
 
 ## Error envelope
 

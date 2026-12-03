@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -146,6 +147,15 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 		result, e := executeSQLStatement(statementCtx, conn, policy, st, &budget)
 		if e == nil && policy.schema {
 			e = validateSQLSchema(statementCtx, conn, policy)
+			if e == nil {
+				// Run fixed maintenance commands only after schema validation,
+				// then restore the policy before application SQL resumes.
+				e = setSQLAuthorizer(conn, nil)
+				if e == nil {
+					e = EnsureFTSSecureDelete(statementCtx, conn)
+				}
+				e = errors.Join(e, setSQLAuthorizer(conn, policy.authorize))
+			}
 		}
 		if statementCtx.Err() != nil {
 			e = domain.NewError(domain.ErrSQLTimeout, 408, "SQL statement deadline exceeded")
@@ -194,6 +204,9 @@ func commitSQL(ctx context.Context, control func(context.Context, string) error)
 }
 
 func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy, st TransactionStatement, budget *resultBudget) (StatementResult, error) {
+	if err := rejectFTSControlInserts(st.SQL, policy.ftsTables); err != nil {
+		return StatementResult{}, err
+	}
 	if err := boundSQLResult(conn, st.SQL); err != nil {
 		return StatementResult{}, policy.sqlError(err)
 	}

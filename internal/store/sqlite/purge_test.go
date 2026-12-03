@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/k2b-dev/rsql/internal/domain"
 )
@@ -50,6 +51,10 @@ func TestNamespaceConnectionsOverwriteDeletedContent(t *testing.T) {
 					if err := conn.QueryRowContext(context.Background(), "PRAGMA secure_delete").Scan(&enabled); err != nil || enabled != 1 {
 						t.Fatalf("secure_delete = %d, want ON (1): %v", enabled, err)
 					}
+					var limit int
+					if err := conn.QueryRowContext(context.Background(), "PRAGMA journal_size_limit").Scan(&limit); err != nil || limit != 0 {
+						t.Fatalf("journal_size_limit = %d, want 0: %v", limit, err)
+					}
 				}
 				for _, conn := range conns {
 					if err := conn.Close(); err != nil {
@@ -70,9 +75,9 @@ func TestSQLCannotDisableDeletedContentOverwrites(t *testing.T) {
 	}
 }
 
-// SQLite's B-tree overwrite setting alone leaves deleted terms inside live
-// FTS5 segment blobs. Purge must merge them before truncating their old frames.
-func TestPurgeOverwritesObsoleteFTS5Segments(t *testing.T) {
+// FTS5's own secure-delete setting removes terms incrementally, before Purge
+// drains old journal frames. No whole-index optimize is needed.
+func TestPurgeWithIncrementalFTS5Overwrites(t *testing.T) {
 	for _, options := range []string{"", ", content='', contentless_delete=1", ", content='notes', content_rowid='id'"} {
 		t.Run(options, func(t *testing.T) {
 			db, path := openTestDB(t)
@@ -86,6 +91,9 @@ func TestPurgeOverwritesObsoleteFTS5Segments(t *testing.T) {
 			}
 			exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)`)
 			exec(`CREATE VIRTUAL TABLE search USING fts5(body` + options + `)`)
+			if err := EnsureFTSSecureDelete(context.Background(), db); err != nil {
+				t.Fatal(err)
+			}
 			exec(`INSERT INTO notes VALUES(1, ?)`, pattern)
 			// One deleted document among 1,000 survivors must be removed even
 			// below contentless FTS5's automatic tombstone merge threshold.
@@ -122,7 +130,8 @@ func TestPurgeOverwritesObsoleteFTS5Segments(t *testing.T) {
 
 func TestPurgeRejectsPinnedWALAndCanRetry(t *testing.T) {
 	db, path := openTestDB(t)
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=1; CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('old')`); err != nil {
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=600000; CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('old')`); err != nil {
 		t.Fatal(err)
 	}
 	reader, err := sql.Open(NamespaceDriver, path)
@@ -142,10 +151,23 @@ func TestPurgeRejectsPinnedWALAndCanRetry(t *testing.T) {
 	if _, err := db.Exec(`UPDATE notes SET body=NULL`); err != nil {
 		t.Fatal(err)
 	}
-	err = Purge(context.Background(), db)
-	var e *domain.Error
-	if !errors.As(err, &e) || e.Code != domain.ErrDatabaseBusy || e.HTTPStatus != 503 {
-		t.Fatalf("pinned WAL must reject purge: %v", err)
+	for _, timeout := range []time.Duration{5 * time.Second, 50 * time.Millisecond} {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		started := time.Now()
+		err = Purge(ctx, db)
+		elapsed := time.Since(started)
+		cancel()
+		var e *domain.Error
+		if !errors.Is(err, context.DeadlineExceeded) && (!errors.As(err, &e) || e.Code != domain.ErrDatabaseBusy) {
+			t.Fatalf("pinned WAL must reject purge: %v", err)
+		}
+		if elapsed > min(timeout, time.Second)+500*time.Millisecond {
+			t.Fatalf("checkpoint ignored bounded busy handler: %v (budget %v)", elapsed, timeout)
+		}
+		var restored int
+		if err := db.QueryRow("PRAGMA busy_timeout").Scan(&restored); err != nil || restored != 600000 {
+			t.Fatalf("busy_timeout not restored: %d %v", restored, err)
+		}
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
@@ -155,6 +177,48 @@ func TestPurgeRejectsPinnedWALAndCanRetry(t *testing.T) {
 	}
 	if wal := readPurgeFile(t, path+"-wal"); len(wal) != 0 {
 		t.Fatalf("WAL not truncated: %d bytes", len(wal))
+	}
+}
+
+func TestPurgeDrainsLegacyPersistJournal(t *testing.T) {
+	db, path := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	const pattern = "rsqllegacyrollbackjournaluniquepatternabcdefghijk"
+	if _, err := db.Exec(`PRAGMA journal_mode=PERSIST; PRAGMA journal_size_limit=-1;
+		CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES(?)`, pattern); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE notes SET body=NULL; PRAGMA query_only=1`); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := os.ReadFile(path + "-journal")
+	if err != nil || !bytes.Contains(journal, []byte(pattern)) {
+		t.Fatalf("legacy PERSIST fixture has no deleted pattern: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Purge(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-journal", "-wal"} {
+		content, err := os.ReadFile(path + suffix)
+		if errors.Is(err, os.ErrNotExist) && suffix != "" {
+			continue
+		}
+		if err != nil || bytes.Contains(content, []byte(pattern)) {
+			t.Fatalf("deleted pattern in database%s: %v", suffix, err)
+		}
+		if suffix != "" && len(content) != 0 {
+			t.Fatalf("database%s not empty: %d bytes", suffix, len(content))
+		}
+	}
+	var mode string
+	var readOnly int
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "persist" {
+		t.Fatalf("journal_mode not restored: %s %v", mode, err)
+	}
+	if err := db.QueryRow("PRAGMA query_only").Scan(&readOnly); err != nil || readOnly != 1 {
+		t.Fatalf("query_only not restored: %d %v", readOnly, err)
 	}
 }
 

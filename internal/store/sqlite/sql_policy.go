@@ -25,6 +25,7 @@ type sqlPolicy struct {
 	existing    map[string]bool
 	managed     map[string]bool
 	managedSQL  map[string]string
+	ftsTables   map[string]bool
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
@@ -306,7 +307,21 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
 			p.managedSQL[o.name] = o.sql
 		}
 	}
+	kinds, err := tableKinds(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	p.trackFTSTables(kinds)
 	return p, nil
+}
+
+func (p *sqlPolicy) trackFTSTables(kinds map[string]string) {
+	p.ftsTables = make(map[string]bool)
+	for name, kind := range kinds {
+		if kind == "virtual" {
+			p.ftsTables[strings.ToLower(name)] = true
+		}
+	}
 }
 
 // SQLite defers compiling view bodies, defaults, CHECKs and foreign keys.
@@ -321,6 +336,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	if err != nil {
 		return p.sqlError(err)
 	}
+	p.trackFTSTables(kinds)
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
@@ -341,6 +357,10 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot change structured schema definitions")
 		}
 		if typ == "trigger" && !managed {
+			if err := rejectFTSControlInserts(definition, p.ftsTables); err != nil {
+				rows.Close()
+				return err
+			}
 			triggers = append(triggers, [2]string{name, owner})
 		}
 		if typ != "table" && typ != "view" {

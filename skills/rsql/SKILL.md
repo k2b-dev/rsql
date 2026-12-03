@@ -84,8 +84,9 @@ Database and CSV imports remain administrative operations.
 
 After committing retention deletions, call `POST /v1/{namespace}/purge`
 (Go `db.Purge(ctx)`, TypeScript `client.ns(name).purge()`) and confirm success.
-Every connection overwrites deleted B-tree content; purge also removes obsolete
-FTS5 entries and truncates the WAL. Retry busy or timed-out finalization. See
+Every connection overwrites deleted B-tree content and empties rollback journals;
+FTS5 uses incremental secure-delete. Purge drains the WAL and rollback journal,
+including on read-only namespaces. Retry busy or timed-out finalization. See
 `references/storage-and-queries.md` for the backup and imported-file boundaries.
 
 ## Query guidance

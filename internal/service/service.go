@@ -165,7 +165,18 @@ func configureNamespaceWrite(_ string, db *sql.DB) error {
 			return err
 		}
 	}
-	return sqlite.ApplyNamespaceConfig(db, cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
+	defer cancel()
+	writable := cfg
+	writable.ReadOnly = false
+	writable.BusyTimeout = min(max(cfg.BusyTimeout, 1), 1000)
+	if err := sqlite.ApplyNamespaceConfigContext(ctx, db, writable); err != nil {
+		return err
+	}
+	if err := sqlite.EnsureFTSSecureDelete(ctx, db); err != nil {
+		return err
+	}
+	return sqlite.ApplyNamespaceConfigContext(ctx, db, cfg)
 }
 
 // Close closes all service resources.
@@ -661,6 +672,9 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
 	defer cancel()
 	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
+		return err
+	}
+	if err := sqlite.EnsureFTSSecureDelete(ctx, db); err != nil {
 		return err
 	}
 	return configureImportDatabase(db, path, cfg)

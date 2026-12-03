@@ -26,7 +26,7 @@ func TestPurgeHTTPAuthorizationMethodsAndErrors(t *testing.T) {
 		{"POST", "purged", "wrong", false, 401},
 		{"GET", "purged", "secret", false, 405},
 		{"POST", "missing", "secret", false, 404},
-		{"POST", "readonly", "secret", false, 405},
+		{"POST", "readonly", "secret", false, 204},
 		{"POST", "purged", "secret", true, 408},
 		{"POST", "purged", "secret", false, 204},
 		{"POST", "purged", "secret", false, 204},
