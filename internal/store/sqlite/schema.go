@@ -819,7 +819,11 @@ func CreateIndex(db *sql.DB, table string, req domain.IndexCreateRequest) error 
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), MaxSQLDuration)
 		defer cancel()
-		if err := enableFTSSecureDelete(ctx, tx, name); err != nil {
+		var secureDelete bool
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(json_extract((SELECT metadata_json FROM _meta WHERE entity_type='namespace_config' AND entity_name='self'), '$.fts_secure_delete'), 0)`).Scan(&secureDelete); err != nil {
+			return err
+		}
+		if err := setFTSSecureDelete(ctx, tx, name, secureDelete); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO ` + quotedIdentifier(name) + ` (rowid, ` + colList + `) SELECT id, ` + colList + ` FROM ` + quotedIdentifier(table)); err != nil {

@@ -241,7 +241,7 @@ func replayDefinitions(ctx context.Context, definitions []string) error {
 		return err
 	}
 	defer conn.Close()
-	policy, err := loadSQLPolicy(ctx, conn)
+	policy, err := loadSQLPolicy(ctx, conn, false)
 	if err != nil {
 		return err
 	}

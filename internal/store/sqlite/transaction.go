@@ -152,7 +152,7 @@ func ExecuteTransactionOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 				// then restore the policy before application SQL resumes.
 				e = setSQLAuthorizer(conn, nil)
 				if e == nil {
-					e = EnsureFTSSecureDelete(statementCtx, conn)
+					e = ConfigureFTSSecureDelete(statementCtx, conn, cfg.FTSSecureDelete)
 				}
 				e = errors.Join(e, setSQLAuthorizer(conn, policy.authorize))
 			}
@@ -204,7 +204,7 @@ func commitSQL(ctx context.Context, control func(context.Context, string) error)
 }
 
 func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy, st TransactionStatement, budget *resultBudget) (StatementResult, error) {
-	if err := rejectFTSControlInserts(st.SQL, policy.ftsTables); err != nil {
+	if err := rejectFTSControlInserts(st.SQL, policy.ftsTables); policy.ftsSecureDelete && err != nil {
 		return StatementResult{}, err
 	}
 	if err := boundSQLResult(conn, st.SQL); err != nil {

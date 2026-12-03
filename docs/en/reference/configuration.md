@@ -76,7 +76,7 @@ The token is redacted in output.
 
 Server configuration controls the process. Each namespace separately stores
 `journal_mode`, `synchronous`, `busy_timeout`, `max_db_size`, `query_timeout`,
-`foreign_keys`, and `read_only`. Manage those through the
+`foreign_keys`, `read_only`, and `fts_secure_delete`. Manage those through the
 [Namespace API](/en/reference/namespaces-api).
 
 Namespace `journal_mode` accepts SQLite's `delete`, `truncate`, `persist`,
@@ -88,7 +88,11 @@ configuration.
 
 Every namespace connection also uses `secure_delete=ON`. This cannot be
 disabled through namespace configuration or SQL. `journal_size_limit=0` empties
-rollback journals after commit. FTS5 tables use their own `secure-delete=1`
-setting, enabled on creation, import, and opening an existing writer. After
+rollback journals after commit. Namespace `fts_secure_delete` defaults to
+`false`; enable it before retention writes to set FTS5 `secure-delete=1`.
+It applies to creation, import, configuration updates, and existing writers.
+FTS update/delete costs can increase substantially. Purge returns
+`409 fts_purge_disabled` if any FTS5 table exists with this setting disabled.
+Enabling it later does not erase older index remnants. After
 committing retention deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
 to drain the WAL and any remaining rollback journal.

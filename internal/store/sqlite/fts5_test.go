@@ -75,7 +75,6 @@ func TestSQLApplicationFTS5(t *testing.T) {
 		`CREATE VIRTUAL TABLE short3 USING fts5(metadata_json, contentless_d=1)`,
 		`CREATE VIRTUAL TABLE quoted USING fts5(metadata_json, 'content'='_meta')`,
 		`INSERT INTO note_search_data VALUES (99, x'00')`,
-		`INSERT INTO note_search(note_search, rank) VALUES('secure-delete', 0)`,
 		`DROP TABLE note_search_data`,
 		`SELECT fts5(?)`,
 		`PRAGMA table_list`,
@@ -86,7 +85,7 @@ func TestSQLApplicationFTS5(t *testing.T) {
 			t.Errorf("FTS5 statement accepted: %s: %v", q, err)
 		}
 	}
-	if err := runSQL(t, path, `DROP TRIGGER note_search_insert`, `DROP TRIGGER note_search_delete`, `DROP TABLE note_search`); err != nil {
+	if err := runSQL(t, path, `INSERT INTO note_search(note_search,rank) VALUES('secure-delete',0)`, `DROP TRIGGER note_search_insert`, `DROP TRIGGER note_search_delete`, `DROP TABLE note_search`); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -100,17 +99,17 @@ func TestFTSSettingCannotBeDisabledByStoredTrigger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = runSQL(t, path, `CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('secure-delete',0); END`)
-	var e *domain.Error
-	if errors.As(err, &e) && e.Code == domain.ErrSQLForbidden {
-		return // Refusing the trigger at schema validation preserves the setting.
-	}
-	if err != nil {
+	if err := ConfigureFTSSecureDelete(context.Background(), db, true); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = InsertRows(db, "note", []map[string]any{{"body": "value"}}, "")
-	if err == nil {
-		t.Fatal("row API allowed stored trigger to disable FTS overwrites")
+	cfg := sqlTestConfig()
+	cfg.FTSSecureDelete = true
+	for _, query := range []string{`INSERT INTO search(search,rank) VALUES('secure-delete',0)`, `CREATE TRIGGER disable_overwrites AFTER INSERT ON note BEGIN INSERT INTO search(search,rank) VALUES('secure-delete',0); END`} {
+		_, _, err := ExecuteTransaction(context.Background(), path, cfg, TransactionRequest{Statements: []TransactionStatement{{SQL: query}}})
+		var e *domain.Error
+		if !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+			t.Fatalf("FTS overwrite setting can be disabled: %v", err)
+		}
 	}
 }
 
@@ -143,7 +142,7 @@ func TestExistingFTSTriggerCannotDisableOverwrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	var e *domain.Error
-	if err := EnsureFTSSecureDelete(context.Background(), db); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
+	if err := ConfigureFTSSecureDelete(context.Background(), db, true); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
 		t.Fatalf("existing trigger can disable overwrites: %v", err)
 	}
 }

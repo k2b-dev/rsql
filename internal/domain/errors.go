@@ -17,6 +17,7 @@ const (
 	ErrSQLNotReadOnly    ErrorCode = "sql_not_read_only"
 	ErrQuotaExceeded     ErrorCode = "quota_exceeded"
 	ErrDatabaseBusy      ErrorCode = "database_busy"
+	ErrFTSPurgeDisabled  ErrorCode = "fts_purge_disabled"
 	ErrSQLForbidden      ErrorCode = "sql_forbidden"
 	ErrSQLTimeout        ErrorCode = "sql_timeout"
 	ErrSQLLimitExceeded  ErrorCode = "sql_limit_exceeded"

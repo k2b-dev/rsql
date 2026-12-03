@@ -91,7 +91,7 @@ func TestPurgeWithIncrementalFTS5Overwrites(t *testing.T) {
 			}
 			exec(`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)`)
 			exec(`CREATE VIRTUAL TABLE search USING fts5(body` + options + `)`)
-			if err := EnsureFTSSecureDelete(context.Background(), db); err != nil {
+			if err := ConfigureFTSSecureDelete(context.Background(), db, true); err != nil {
 				t.Fatal(err)
 			}
 			exec(`INSERT INTO notes VALUES(1, ?)`, pattern)

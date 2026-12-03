@@ -92,7 +92,7 @@ func acquireSQLConnection(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 			return fail(err)
 		}
 	}
-	policy, err := loadSQLPolicy(ctx, conn)
+	policy, err := loadSQLPolicy(ctx, conn, cfg.FTSSecureDelete)
 	if err != nil {
 		return fail(err)
 	}

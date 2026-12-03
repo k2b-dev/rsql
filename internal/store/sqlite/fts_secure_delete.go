@@ -14,11 +14,11 @@ type ftsConfigConnection interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-// EnsureFTSSecureDelete enables incremental overwrites on accepted FTS5 tables.
+// ConfigureFTSSecureDelete applies the namespace's FTS5 overwrite setting.
 // It touches only configuration, never the existing index segments. Call after
 // schema validation, outside the application SQL authorizer, with a deadline.
 // Existing tables persist the setting, so later opens perform no config writes.
-func EnsureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection) error {
+func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, enabled bool) error {
 	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_list WHERE schema='main' AND type='virtual'`)
 	if err != nil {
 		return err
@@ -35,42 +35,48 @@ func EnsureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection) error 
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	// An existing stored trigger must not turn off the setting on a later row
-	// API write. New SQL and imports enforce this same boundary at validation.
-	tables := make(map[string]bool, len(names))
+	if enabled {
+		// An existing stored trigger must not turn off the setting on a later row
+		// API write. New SQL and imports enforce this same boundary at validation.
+		tables := make(map[string]bool, len(names))
+		for _, name := range names {
+			tables[strings.ToLower(name)] = true
+		}
+		triggers, err := conn.QueryContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='trigger'`)
+		if err != nil {
+			return err
+		}
+		for triggers.Next() {
+			var definition string
+			if err := triggers.Scan(&definition); err != nil {
+				triggers.Close()
+				return err
+			}
+			if err := frameSQLStatement(definition); err != nil {
+				triggers.Close()
+				return err
+			}
+			if err := rejectFTSControlInserts(definition, tables); err != nil {
+				triggers.Close()
+				return err
+			}
+		}
+		if err := errors.Join(triggers.Err(), triggers.Close()); err != nil {
+			return err
+		}
+	}
+	want := 0
+	if enabled {
+		want = 1
+	}
 	for _, name := range names {
-		tables[strings.ToLower(name)] = true
-	}
-	triggers, err := conn.QueryContext(ctx, `SELECT sql FROM sqlite_schema WHERE type='trigger'`)
-	if err != nil {
-		return err
-	}
-	for triggers.Next() {
-		var definition string
-		if err := triggers.Scan(&definition); err != nil {
-			triggers.Close()
-			return err
-		}
-		if err := frameSQLStatement(definition); err != nil {
-			triggers.Close()
-			return err
-		}
-		if err := rejectFTSControlInserts(definition, tables); err != nil {
-			triggers.Close()
-			return err
-		}
-	}
-	if err := errors.Join(triggers.Err(), triggers.Close()); err != nil {
-		return err
-	}
-	for _, name := range names {
-		var enabled int
-		err := conn.QueryRowContext(ctx, `SELECT v FROM `+quotedIdentifier(name+"_config")+` WHERE k='secure-delete'`).Scan(&enabled)
+		var current int
+		err := conn.QueryRowContext(ctx, `SELECT v FROM `+quotedIdentifier(name+"_config")+` WHERE k='secure-delete'`).Scan(&current)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if enabled != 1 {
-			if err := enableFTSSecureDelete(ctx, conn, name); err != nil {
+		if current != want {
+			if err := setFTSSecureDelete(ctx, conn, name, enabled); err != nil {
 				return err
 			}
 		}
@@ -78,11 +84,15 @@ func EnsureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection) error 
 	return nil
 }
 
-func enableFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, name string) error {
+func setFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, name string, enabled bool) error {
 	index := quotedIdentifier(name)
-	_, err := conn.ExecContext(ctx, `INSERT INTO `+index+` (`+index+`, rank) VALUES ('secure-delete', 1)`)
+	value := 0
+	if enabled {
+		value = 1
+	}
+	_, err := conn.ExecContext(ctx, `INSERT INTO `+index+` (`+index+`, rank) VALUES ('secure-delete', ?)`, value)
 	if err != nil {
-		return fmt.Errorf("enable FTS5 deleted-content overwrites: %w", err)
+		return fmt.Errorf("configure FTS5 deleted-content overwrites: %w", err)
 	}
 	return nil
 }

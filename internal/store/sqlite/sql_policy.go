@@ -19,13 +19,14 @@ type sqlPolicy struct {
 	dirty bool
 	// importing validates an uploaded file: every table compiles, and rsql's
 	// FTS indexes (checked by text first) may write and read their tables.
-	importing   bool
-	importedFTS map[string]bool
-	changes     map[string]bool
-	existing    map[string]bool
-	managed     map[string]bool
-	managedSQL  map[string]string
-	ftsTables   map[string]bool
+	importing       bool
+	importedFTS     map[string]bool
+	changes         map[string]bool
+	existing        map[string]bool
+	managed         map[string]bool
+	managedSQL      map[string]string
+	ftsTables       map[string]bool
+	ftsSecureDelete bool
 }
 
 // Explicit built-in allowlist: new extension or filesystem functions are denied
@@ -264,8 +265,9 @@ func (p *sqlPolicy) sqlError(err error) error {
 	return err
 }
 
-func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
+func loadSQLPolicy(ctx context.Context, conn *sql.Conn, protectFTS bool) (*sqlPolicy, error) {
 	p := &sqlPolicy{changes: make(map[string]bool), existing: make(map[string]bool), managed: make(map[string]bool), managedSQL: make(map[string]string)}
+	p.ftsSecureDelete = protectFTS
 	rows, err := conn.QueryContext(ctx, `SELECT name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return nil, err
@@ -307,11 +309,13 @@ func loadSQLPolicy(ctx context.Context, conn *sql.Conn) (*sqlPolicy, error) {
 			p.managedSQL[o.name] = o.sql
 		}
 	}
-	kinds, err := tableKinds(ctx, conn)
-	if err != nil {
-		return nil, err
+	if protectFTS {
+		kinds, err := tableKinds(ctx, conn)
+		if err != nil {
+			return nil, err
+		}
+		p.trackFTSTables(kinds)
 	}
-	p.trackFTSTables(kinds)
 	return p, nil
 }
 
@@ -336,7 +340,9 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 	if err != nil {
 		return p.sqlError(err)
 	}
-	p.trackFTSTables(kinds)
+	if p.ftsSecureDelete {
+		p.trackFTSTables(kinds)
+	}
 	rows, err := conn.QueryContext(ctx, `SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_schema`)
 	if err != nil {
 		return p.sqlError(err)
@@ -357,7 +363,7 @@ func validateSQLSchema(ctx context.Context, conn *sql.Conn, p *sqlPolicy) error 
 			return domain.NewError(domain.ErrSQLForbidden, 400, "SQL cannot change structured schema definitions")
 		}
 		if typ == "trigger" && !managed {
-			if err := rejectFTSControlInserts(definition, p.ftsTables); err != nil {
+			if err := rejectFTSControlInserts(definition, p.ftsTables); p.ftsSecureDelete && err != nil {
 				rows.Close()
 				return err
 			}

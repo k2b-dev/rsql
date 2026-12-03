@@ -27,7 +27,7 @@ func testPurgeOverwritesDeletedContentAndExports(t *testing.T, mode string) {
 			t.Run(api+"/"+mutation, func(t *testing.T) {
 				svc := newTestService(t)
 				const ns = "purged"
-				if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: ns, Config: domain.NamespaceConfig{JournalMode: mode}}); err != nil {
+				if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: ns, Config: domain.NamespaceConfig{JournalMode: mode, FTSSecureDelete: true}}); err != nil {
 					t.Fatal(err)
 				}
 				exec := func(q string, params ...any) {

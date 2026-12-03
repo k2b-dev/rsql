@@ -37,15 +37,20 @@ content with zeros. This is always enabled. Every connection also sets
 `journal_size_limit=0`, so rollback journals are truncated after commit,
 including `journal_mode=persist`.
 
-FTS5 tables use their own `secure-delete=1` setting. rsql enables it when
-creating or importing a table and upgrades existing tables when opening the
-namespace writer. The persisted setting removes deleted index entries during
-the deletion itself; purge does not rebuild or optimize the index. Initial
-enablement reads and updates configuration under a deadline, without rewriting
-historical segments. Old page images can remain in the WAL until finalization.
-External tools reading these FTS5 indexes require SQLite 3.42 or newer.
-Incremental overwrites can substantially increase FTS5 update and delete costs;
-measure retention batches against your application's indexed text.
+If the namespace uses FTS5, enable namespace `fts_secure_delete` before writing
+indexed content that must later be erased. This setting defaults to `false`:
+incremental FTS overwrites can substantially increase update and delete costs.
+With `true`, rsql sets FTS5 `secure-delete=1` at creation, import, configuration
+updates, and writer opening. Other namespaces keep FTS5's default write cost.
+The persisted setting removes deleted entries during deletion; purge does not
+rebuild indexes. Enabling it later does not erase historical index remnants.
+Old page images can remain in the WAL until finalization. External tools
+reading indexes written with this setting require SQLite 3.42 or newer.
+
+A namespace with any FTS5 table and `fts_secure_delete=false` returns
+`409 fts_purge_disabled`, even for an empty index. Purge cannot confirm FTS
+destruction in that configuration. Namespaces without FTS5 need no opt-in.
+For new retention databases, set `fts_secure_delete=true` when provisioning.
 
 After committing all deletions and removing application-owned copies, call:
 

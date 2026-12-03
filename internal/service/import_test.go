@@ -116,6 +116,14 @@ func TestImportKeepsApplicationSchema(t *testing.T) {
 func TestImportRejectsUntrustedSchema(t *testing.T) {
 	svc := newTestService(t)
 	content := importFixture(t, svc)
+	cfg, err := svc.GetNamespaceConfig("target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.FTSSecureDelete = true
+	if _, err := svc.UpdateNamespaceConfig("target", cfg); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.InsertRows("target", "people", []map[string]any{{"name": "keep"}}, "", nil); err == nil {
 		t.Fatal("target unexpectedly has the source schema")
 	}

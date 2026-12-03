@@ -39,6 +39,13 @@ Returns `201` with the namespace record. Omitted creation settings default to
 WAL with `synchronous=full`, a 5000 ms busy timeout, a 10000 ms query timeout,
 foreign keys enabled, no quota, and read-write mode.
 
+`fts_secure_delete` defaults to `false`. Set it to `true` before retention
+writes if the namespace uses FTS5 and deleted index content must be overwritten.
+Go exposes `NamespaceConfig.FTSSecureDelete`; TypeScript exposes
+`config.fts_secure_delete`. It increases FTS update/delete costs. Purge refuses
+namespaces containing FTS5 while the setting is disabled. See
+[Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content).
+
 Namespace names must match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`.
 
 ## List and get

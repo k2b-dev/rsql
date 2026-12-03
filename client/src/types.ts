@@ -15,6 +15,8 @@ export interface CreateRsqlClientOptions {
 }
 
 export interface NamespaceConfig {
+  /** Overwrite deleted FTS5 entries; default false. Enable before retention deletions. */
+  fts_secure_delete?: boolean;
   journal_mode: string;
   synchronous?: "full" | "normal";
   busy_timeout: number;

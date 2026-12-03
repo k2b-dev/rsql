@@ -173,7 +173,7 @@ func configureNamespaceWrite(_ string, db *sql.DB) error {
 	if err := sqlite.ApplyNamespaceConfigContext(ctx, db, writable); err != nil {
 		return err
 	}
-	if err := sqlite.EnsureFTSSecureDelete(ctx, db); err != nil {
+	if err := sqlite.ConfigureFTSSecureDelete(ctx, db, cfg.FTSSecureDelete); err != nil {
 		return err
 	}
 	return sqlite.ApplyNamespaceConfigContext(ctx, db, cfg)
@@ -372,9 +372,27 @@ func (s *Service) UpdateNamespaceConfig(name string, cfg domain.NamespaceConfig)
 		if err := sqlite.ApplyNamespaceConfig(db, writable); err != nil {
 			return err
 		}
-		if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
+		defer cancel()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
 			return err
 		}
+		defer tx.Rollback()
+		if err := sqlite.ConfigureFTSSecureDelete(ctx, tx, cfg.FTSSecureDelete); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO _meta(entity_type,entity_name,metadata_json) VALUES('namespace_config','self',?) ON CONFLICT(entity_type,entity_name) DO UPDATE SET metadata_json=excluded.metadata_json`, string(raw)); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		sqlite.InvalidateRuntime(db)
 		if cfg.ReadOnly {
 			_, err := db.Exec("PRAGMA query_only=1")
 			return err
@@ -674,7 +692,7 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
 		return err
 	}
-	if err := sqlite.EnsureFTSSecureDelete(ctx, db); err != nil {
+	if err := sqlite.ConfigureFTSSecureDelete(ctx, db, cfg.FTSSecureDelete); err != nil {
 		return err
 	}
 	return configureImportDatabase(db, path, cfg)

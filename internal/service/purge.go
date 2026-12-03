@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/k2b-dev/rsql/internal/domain"
 	"github.com/k2b-dev/rsql/internal/store/sqlite"
 )
 
@@ -24,6 +25,15 @@ func (s *Service) Purge(ctx context.Context, ns string) error {
 		}
 		ctx, cancel := context.WithTimeout(ctx, statementTimeout(cfg.QueryTimeout))
 		defer cancel()
+		if !cfg.FTSSecureDelete {
+			var hasFTS bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE schema='main' AND type='virtual')`).Scan(&hasFTS); err != nil {
+				return err
+			}
+			if hasFTS {
+				return domain.NewError(domain.ErrFTSPurgeDisabled, 409, "FTS purge requires namespace fts_secure_delete enabled before deleting indexed content; enabling it later does not erase older index entries")
+			}
+		}
 		err := sqlite.Purge(ctx, db)
 		if err != nil && ctx.Err() != nil {
 			return ctx.Err()

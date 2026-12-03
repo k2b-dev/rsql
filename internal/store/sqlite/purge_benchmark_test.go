@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // BenchmarkSecureDeleteWrite models a hot namespace with 10,000 indexed 1 KiB
@@ -253,4 +255,112 @@ func benchmarkFTSTextDocument(id, words int) string {
 		data = append(data, ' ')
 	}
 	return string(data)
+}
+
+// BenchmarkFTSMergeLargeIndex measures the investigated merge alternative.
+// Run explicitly with -benchtime=1x. It is not the purge implementation.
+func BenchmarkFTSMergeLargeIndex(b *testing.B) {
+	db, path := seedFTSBenchmark(b, 200000, 64, 0, benchmarkFTSDocument)
+	var indexBytes int64
+	if err := db.QueryRow(`SELECT sum(length(block)) FROM search_data`).Scan(&indexBytes); err != nil {
+		b.Fatal(err)
+	}
+	if err := Purge(context.Background(), db); err != nil {
+		b.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM search WHERE rowid BETWEEN 1 AND 100`); err != nil {
+		b.Fatal(err)
+	}
+	var maxHold, timeTotal time.Duration
+	var calls int
+	b.ResetTimer()
+	for ; calls < 10000; calls++ {
+		var before, after int64
+		if err := db.QueryRow(`SELECT total_changes()`).Scan(&before); err != nil {
+			b.Fatal(err)
+		}
+		pages := 64
+		if calls == 0 {
+			pages = -64
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		start := time.Now()
+		_, err := db.ExecContext(ctx, `INSERT INTO search(search,rank) VALUES('merge',?)`, pages)
+		hold := time.Since(start)
+		cancel()
+		maxHold = max(maxHold, hold)
+		timeTotal += hold
+		if err != nil {
+			b.Fatalf("call %d hold=%v: %v", calls, hold, err)
+		}
+		if err := db.QueryRow(`SELECT total_changes()`).Scan(&after); err != nil {
+			b.Fatal(err)
+		}
+		if after-before < 2 {
+			calls++
+			break
+		}
+	}
+	if err := Purge(context.Background(), db); err != nil {
+		b.Fatal(err)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(calls), "calls")
+	b.ReportMetric(float64(maxHold.Microseconds())/1000, "max-hold-ms")
+	b.ReportMetric(timeTotal.Seconds(), "merge-seconds")
+	b.ReportMetric(float64(indexBytes)/(1<<20), "index-MiB")
+	b.ReportMetric(float64(info.Size())/(1<<20), "database-MiB")
+}
+
+// BenchmarkFTSMergePageBudget reproduces output-budget overshoot on one term.
+// A deadline cancels the command and rolls back its progress; retries start over.
+// Run explicitly with -benchtime=1x.
+func BenchmarkFTSMergePageBudget(b *testing.B) {
+	db, _ := seedFTSBenchmark(b, 0, 0, 0, benchmarkFTSDocument)
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA journal_mode=WAL;INSERT INTO search(search,rank) VALUES('automerge',0)`); err != nil {
+		b.Fatal(err)
+	}
+	body := strings.Repeat("common ", 1000)
+	for batch := 0; batch < 100; batch++ {
+		tx, err := db.Begin()
+		if err != nil {
+			b.Fatal(err)
+		}
+		for i := 0; i < 1000; i++ {
+			if _, err := tx.Exec(`INSERT INTO search(body) VALUES(?)`, body); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	var structureBefore []byte
+	if err := db.QueryRow(`SELECT block FROM search_data WHERE id=10`).Scan(&structureBefore); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for attempt := 0; attempt < 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		started := time.Now()
+		_, err := db.ExecContext(ctx, `INSERT INTO search(search,rank) VALUES('merge',-1)`)
+		elapsed := time.Since(started)
+		cancel()
+		var structureAfter []byte
+		if e := db.QueryRow(`SELECT block FROM search_data WHERE id=10`).Scan(&structureAfter); e != nil {
+			b.Fatal(e)
+		}
+		b.Logf("one-output-page budget attempt %d: elapsed=%v committed-progress=%v error=%v", attempt+1, elapsed, !bytes.Equal(structureBefore, structureAfter), err)
+	}
+	b.StopTimer()
+	var size int64
+	if e := db.QueryRow(`SELECT sum(length(block)) FROM search_data`).Scan(&size); e != nil {
+		b.Fatal(e)
+	}
+	b.Logf("index %.1f MiB", float64(size)/(1<<20))
 }

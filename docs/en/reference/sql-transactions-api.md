@@ -162,12 +162,13 @@ listings like other application tables. The row API refuses writes to FTS5
 tables and their shadow tables with `400`; write the FTS5 table through SQL. `DROP TABLE` on the FTS5 table removes them. FTS indexes created
 through the structured schema API are unchanged and stay internal.
 
-rsql owns FTS5 maintenance configuration and always enables `secure-delete=1`.
-SQL and stored triggers cannot write maintenance commands through the hidden
+rsql owns FTS5 maintenance configuration. Namespace `fts_secure_delete`
+defaults to `false`; enable it before retention writes for `secure-delete=1`.
+With this setting enabled, SQL and stored triggers cannot write maintenance commands through the hidden
 table-name column. A single `INSERT ... VALUES ('delete', ...)` with a literal
 `'delete'` command remains available to synchronize external-content indexes.
 Computed commands and multi-row command inserts return `400 sql_forbidden`.
-An existing trigger that attempts other maintenance must be removed before
+To enable this setting, an existing trigger that attempts other maintenance must be removed before
 the namespace writer can open. Export the database, remove the trigger with
 SQLite, and import the updated file. Imports enforce the same command boundary.
 

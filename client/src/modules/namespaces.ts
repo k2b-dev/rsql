@@ -124,6 +124,7 @@ const withDefaultNamespaceConfig = (config?: NamespaceConfig): NamespaceConfig =
     query_timeout: 10000,
     foreign_keys: true,
     read_only: false,
+    fts_secure_delete: false,
   };
 
   return {
