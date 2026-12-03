@@ -379,6 +379,9 @@ func (s *Service) UpdateNamespaceConfig(name string, cfg domain.NamespaceConfig)
 			return err
 		}
 		defer tx.Rollback()
+		if err := sqlite.MarkFTSResidueOnOptIn(ctx, tx, cfg.FTSSecureDelete); err != nil {
+			return err
+		}
 		if err := sqlite.ConfigureFTSSecureDelete(ctx, tx, cfg.FTSSecureDelete); err != nil {
 			return err
 		}
@@ -692,9 +695,6 @@ func validateImportDatabase(path string, cfg domain.NamespaceConfig) error {
 	if err := sqlite.ValidateImportedSchema(ctx, db, path); err != nil {
 		return err
 	}
-	if err := sqlite.ConfigureFTSSecureDelete(ctx, db, cfg.FTSSecureDelete); err != nil {
-		return err
-	}
 	return configureImportDatabase(db, path, cfg)
 }
 
@@ -725,7 +725,27 @@ func prepareImportReplacement(currentPath, stagedPath string) error {
 }
 
 func configureImportDatabase(db *sql.DB, path string, cfg domain.NamespaceConfig) error {
-	if err := sqlite.PutMeta(db, "namespace_config", "self", cfg); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), sqlite.MaxSQLDuration)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := sqlite.MarkFTSResidueOnOptIn(ctx, tx, cfg.FTSSecureDelete); err != nil {
+		return err
+	}
+	if err := sqlite.ConfigureFTSSecureDelete(ctx, tx, cfg.FTSSecureDelete); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO _meta(entity_type,entity_name,metadata_json) VALUES('namespace_config','self',?) ON CONFLICT(entity_type,entity_name) DO UPDATE SET metadata_json=excluded.metadata_json`, string(raw)); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	storage, err := sqlite.Storage(db, path, cfg.MaxDBSize)

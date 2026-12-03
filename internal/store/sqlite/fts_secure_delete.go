@@ -106,17 +106,8 @@ func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, ena
 		}
 		if current != want {
 			if enabled {
-				// Check segment blocks, not live rows: an empty or contentless
-				// index may still contain entries deleted before opt-in. IDs 1
-				// and 10 hold FTS5 averages and structure, not segment content.
-				var hasSegments bool
-				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quotedIdentifier(name+"_data")+` WHERE id>10)`).Scan(&hasSegments); err != nil {
+				if err := markFTSResidue(ctx, conn, name); err != nil {
 					return err
-				}
-				if hasSegments {
-					if _, err := conn.ExecContext(ctx, `INSERT INTO _meta(entity_type,entity_name,metadata_json) VALUES('fts_residue_possible',?, 'true') ON CONFLICT DO NOTHING`, name); err != nil {
-						return err
-					}
 				}
 			}
 			if err := setFTSSecureDelete(ctx, conn, name, enabled); err != nil {
@@ -125,6 +116,40 @@ func ConfigureFTSSecureDelete(ctx context.Context, conn ftsConfigConnection, ena
 		}
 	}
 	return nil
+}
+
+// MarkFTSResidueOnOptIn records the history boundary before changing the stored
+// namespace setting. A table's current secure-delete=1 does not prove that its
+// older segments were protected. Imports use the uploaded namespace_config as
+// this history boundary, then persist the destination configuration.
+func MarkFTSResidueOnOptIn(ctx context.Context, conn ftsConfigConnection, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	var wasEnabled bool
+	if err := conn.QueryRowContext(ctx, `SELECT coalesce(json_extract((SELECT metadata_json FROM _meta WHERE entity_type='namespace_config' AND entity_name='self'), '$.fts_secure_delete'), 0)`).Scan(&wasEnabled); err != nil {
+		return err
+	}
+	if wasEnabled {
+		return nil
+	}
+	names, err := ftsTableNames(ctx, conn)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := markFTSResidue(ctx, conn, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func markFTSResidue(ctx context.Context, conn ftsConfigConnection, name string) error {
+	// Check segment blocks, not live rows: an empty or contentless index may
+	// still contain deleted entries. IDs 1 and 10 hold averages and structure.
+	_, err := conn.ExecContext(ctx, `INSERT INTO _meta(entity_type,entity_name,metadata_json) SELECT 'fts_residue_possible',?, 'true' WHERE EXISTS(SELECT 1 FROM `+quotedIdentifier(name+"_data")+` WHERE id>10) ON CONFLICT DO NOTHING`, name)
+	return err
 }
 
 // CheckFTSSecureDelete verifies the protected namespace's commit invariant.

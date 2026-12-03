@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -360,5 +361,139 @@ func TestPurgeRechecksFTSOverwriteSetting(t *testing.T) {
 	var e *domain.Error
 	if err := svc.Purge(context.Background(), "protected"); !errors.As(err, &e) || e.Code != domain.ErrSQLForbidden {
 		t.Fatalf("purge accepted unprotected FTS: %v", err)
+	}
+}
+
+func TestFTSOptInMarksPreviouslyConfiguredSegments(t *testing.T) {
+	for _, definition := range []string{`fts5(body)`, `fts5(body, content='', contentless_delete=1)`} {
+		t.Run(definition, func(t *testing.T) {
+			svc := newTestService(t)
+			if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "source"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"live", "deleted", "empty"} {
+				queries := []string{`CREATE VIRTUAL TABLE ` + name + ` USING ` + definition}
+				if name != "empty" {
+					queries = append(queries, `INSERT INTO `+name+`(body) VALUES('historicftspatternabcdefghijk')`)
+				}
+				if name == "deleted" {
+					queries = append(queries, `DELETE FROM `+name)
+				}
+				for _, query := range queries {
+					if _, err := svc.ExecSQL(context.Background(), "source", sqlite.TransactionStatement{SQL: query}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// These commands are allowed before namespace opt-in. The current
+			// table setting says nothing about how its older segments were made.
+			for _, name := range []string{"live", "deleted", "empty"} {
+				if _, err := svc.ExecSQL(context.Background(), "source", sqlite.TransactionStatement{SQL: `INSERT INTO ` + name + `(` + name + `,rank) VALUES('secure-delete',1)`}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exported, err := svc.ExportNamespace("source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			content, err := os.ReadFile(exported)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := svc.GetNamespaceConfig("source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.FTSSecureDelete = true
+			if _, err := svc.UpdateNamespaceConfig("source", cfg); err != nil {
+				t.Fatal(err)
+			}
+			assertMarkers := func(db *sql.DB) {
+				t.Helper()
+				for _, name := range []string{"live", "deleted", "empty"} {
+					var marked bool
+					if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM _meta WHERE entity_type='fts_residue_possible' AND entity_name=?)`, name).Scan(&marked); err != nil || marked != (name != "empty") {
+						t.Fatalf("%s residue marker=%v (%v)", name, marked, err)
+					}
+				}
+			}
+			if err := svc.WithNamespaceRead("source", func(db *sql.DB) error { assertMarkers(db); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			var e *domain.Error
+			if err := svc.Purge(context.Background(), "source"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue {
+				t.Fatalf("late opt-in accepted manually configured index: %v", err)
+			}
+			if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: "target", Config: cfg}); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ImportNamespaceDB("target", bytes.NewReader(content)); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.WithNamespaceRead("target", func(db *sql.DB) error { assertMarkers(db); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.Purge(context.Background(), "target"); !errors.As(err, &e) || e.Code != domain.ErrFTSResidue {
+				t.Fatalf("import accepted manually configured index: %v", err)
+			}
+
+			// The destination may opt in after upload validation. The final
+			// replacement refresh must record the same status in the staged file.
+			staged := filepath.Join(t.TempDir(), "staged.db")
+			if err := os.WriteFile(staged, content, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := validateImportDatabase(staged, defaultNamespaceConfig()); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ns.CloseHandle("target"); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareImportReplacement(control.PathFor(svc.dataDir, "target"), staged); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sqlite.OpenImportedDatabase(staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			assertMarkers(db)
+			assertFTSOverwritesEnabled(t, db, "live", "deleted", "empty")
+		})
+	}
+}
+
+func TestFTSProtectedSegmentsStayPurgeable(t *testing.T) {
+	svc := newTestService(t)
+	cfg := defaultNamespaceConfig()
+	cfg.FTSSecureDelete = true
+	for _, name := range []string{"source", "target"} {
+		if _, err := svc.CreateNamespace(domain.NamespaceDefinition{Name: name, Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, query := range []string{`CREATE VIRTUAL TABLE search USING fts5(body)`, `INSERT INTO search(body) VALUES('protected document')`} {
+		if _, err := svc.ExecSQL(context.Background(), "source", sqlite.TransactionStatement{SQL: query}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := svc.UpdateNamespaceConfig("source", cfg); err != nil {
+		t.Fatal(err)
+	}
+	exported, err := svc.ExportNamespace("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(exported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ImportNamespaceDB("target", bytes.NewReader(content)); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"source", "target"} {
+		if err := svc.Purge(context.Background(), name); err != nil {
+			t.Fatalf("protected segments incorrectly marked in %s: %v", name, err)
+		}
 	}
 }
