@@ -21,7 +21,7 @@ import (
 // never reach another request.
 func OpenSQLPool(path string, readOnly bool, conns int) (*sql.DB, error) {
 	file := &url.URL{Scheme: "file", Path: path}
-	dsn := file.String() + "?_defensive=true&_pragma=trusted_schema(OFF)&_pragma=temp_store(FILE)&_pragma=busy_timeout(1000)"
+	dsn := file.String() + "?_defensive=true&_pragma=secure_delete(ON)&_pragma=trusted_schema(OFF)&_pragma=temp_store(FILE)&_pragma=busy_timeout(1000)"
 	if readOnly {
 		dsn += "&mode=ro&_pragma=query_only(ON)"
 	}

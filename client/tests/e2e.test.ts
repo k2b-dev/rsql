@@ -103,6 +103,8 @@ describe("rsql client e2e", () => {
         expect(deleted.data.length).toBeGreaterThan(0);
       }
 
+      await expectOk(workspace.purge());
+
       await expectOk(
         workspace.tables.create({
           type: "view",

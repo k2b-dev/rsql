@@ -26,6 +26,12 @@ func (d *DatabaseClient) Namespace() string {
 	return d.namespace
 }
 
+// Purge overwrites obsolete FTS5 entries and truncates the WAL after committed
+// deletions. Retry database_busy or sql_timeout before confirming completion.
+func (d *DatabaseClient) Purge(ctx context.Context) error {
+	return d.client.doJSON(ctx, http.MethodPost, d.path("/purge"), nil, nil, nil, nil)
+}
+
 // Table binds operations to one table.
 func (d *DatabaseClient) Table(name string) (*TableClient, error) {
 	if err := validateIdentifier("table", name); err != nil {

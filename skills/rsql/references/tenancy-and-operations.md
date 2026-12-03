@@ -123,5 +123,12 @@ Namespace files use deterministic two-level hash directories below
 addressed; startup deliberately performs no fleet-wide repair or cleanup scan.
 Use export/import and external storage checks for administrative recovery.
 
+Every namespace connection overwrites deleted B-tree content with
+`secure_delete=ON`. After a retention sweep, applications finalize deletions
+with `POST /v1/:ns/purge`, which merges obsolete FTS5 entries and truncates the
+WAL. New exports and duplicates after a successful purge contain no destroyed
+content; previously created backups remain independent copies. See
+`storage-and-queries.md` for the precise scope.
+
 SSE delivery is at-most-once and has no replay cursor. Consumers that require
 durable events need a separate durable event system.

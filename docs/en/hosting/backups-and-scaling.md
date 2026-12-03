@@ -5,7 +5,7 @@ section: Hosting
 order: 100
 description: Back up, restore, move, and shard namespace databases safely.
 tags: [backup, restore, scaling]
-updated: 2026-07-27
+updated: 2026-12-03
 ---
 
 # Backups and Scaling
@@ -23,6 +23,52 @@ Authorization: Bearer <admin-token>
 
 Stream the response directly to durable storage. Do not buffer large exports in
 the gateway.
+
+Exports and duplicates use a compact SQLite snapshot (`VACUUM INTO`), which
+omits free pages and includes committed WAL changes. After a successful purge,
+a new export or duplicate does not contain the destroyed content. Exports
+taken before the purge remain independent copies.
+
+## Purge deleted content
+
+Every namespace connection uses `PRAGMA secure_delete = ON`: deleting a row or
+replacing a value, including setting it to `NULL`, overwrites its freed B-tree
+content with zeros. This is always enabled. Old versions can remain in the WAL
+until a checkpoint, and FTS5 can retain deleted terms in obsolete segments.
+
+After committing all deletions and removing application-owned copies, call:
+
+```http
+POST /v1/tenant_01/purge
+Authorization: Bearer <server-token>
+```
+
+The request has no body. A `204` response confirms that obsolete FTS5 entries
+have been merged away and `wal_checkpoint(TRUNCATE)` has completed: destroyed
+content is absent from the active database and WAL files. Live rows and index
+entries are preserved. Repeating the request is safe.
+
+Purge shares the namespace writer slot with row and SQL writes. It uses the
+namespace `query_timeout` (10 seconds by default), with a 30-second ceiling
+including admission. An active reader can pin old WAL frames; `503
+database_busy` or `408 sql_timeout` means completion has not been confirmed.
+Retry with bounded backoff after readers finish. The earlier deletions stay
+committed even if purge fails. Read-only namespaces return `405 read_only`.
+Purge requires the server bearer token; tenant gateways must authorize it for
+the bound namespace.
+
+Go callers use `db.Purge(ctx)`; TypeScript callers use
+`await client.ns("tenant_01").purge()` and check `result.ok`. Keep the
+application's purge job pending until the call succeeds. Explicit finalization
+lets an application batch a retention sweep without making every write wait
+for readers and a WAL truncation.
+
+The guarantee covers content deleted through rsql after this behavior is
+enabled. It does not erase existing backups, filesystem snapshots, live copies
+in other rows or indexes, or residual content already present in an imported
+database. Applications must keep external-content FTS indexes synchronized
+with their source tables. SQLite file overwrites and WAL truncation do not
+control physical storage copies maintained by the filesystem or device.
 
 ## Restore
 

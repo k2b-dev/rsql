@@ -75,3 +75,9 @@ func TestMiddlewareNormalizesDynamicV1Paths(t *testing.T) {
 		t.Fatalf("expected normalized path metric count 1, got %v", got)
 	}
 }
+
+func TestPurgeMetricHidesNamespace(t *testing.T) {
+	if got := normalizePathForMetrics("/v1/tenant/purge"); got != "/v1/{ns}/purge" {
+		t.Fatalf("purge path label: %q", got)
+	}
+}

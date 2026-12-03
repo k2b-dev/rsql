@@ -18,7 +18,7 @@ import (
 // schema is read.
 func OpenImportedDatabase(path string) (*sql.DB, error) {
 	file := &url.URL{Scheme: "file", Path: path}
-	db, err := sql.Open("sqlite", file.String()+"?_defensive=true&_pragma=trusted_schema(OFF)&_pragma=busy_timeout(1000)")
+	db, err := sql.Open("sqlite", file.String()+"?_defensive=true&_pragma=secure_delete(ON)&_pragma=trusted_schema(OFF)&_pragma=busy_timeout(1000)")
 	if err != nil {
 		return nil, err
 	}

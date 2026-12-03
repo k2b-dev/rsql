@@ -135,7 +135,7 @@ func validateDatabaseRoute(route string) error {
 			return nil
 		}
 		return errors.New("database route has unexpected query path segments")
-	case "subscribe", "changelog", "overview":
+	case "subscribe", "changelog", "overview", "purge":
 		if len(segments) != 1 {
 			return errors.New("database route has unexpected path segments")
 		}

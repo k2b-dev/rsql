@@ -81,6 +81,17 @@ backoff. Lifecycle `408` messages identify deletion or import rather than a
 SQL statement. Startup removes known duplicate/import/export staging files left by
 the previous process; durable backups belong outside those directories.
 
+## Purge deleted content
+
+`POST /v1/:ns/purge` has no request body and returns `204` after obsolete FTS5
+entries have been merged away and the WAL has been truncated. All namespace
+connections always use `secure_delete=ON`. Commit retention deletions first,
+then retry `503 database_busy` or `408 sql_timeout` until purge succeeds.
+Read-only namespaces return `405 read_only`. Purge shares writer admission and
+uses `query_timeout` (default 10 seconds), capped at 30 seconds including
+admission. It requires the server token and gateway authorization for the
+bound namespace. Earlier deletions remain committed if purge fails.
+
 ## Schema and indexes
 
 | Method | Path | Success |

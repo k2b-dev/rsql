@@ -5,7 +5,7 @@ section: Operations
 order: 170
 description: Configure rsql through Cobra flags, environment variables, and dotenv files.
 tags: [configuration, cobra, viper]
-updated: 2026-12-01
+updated: 2026-12-03
 ---
 
 # Configuration
@@ -85,3 +85,8 @@ connections run in SQLite's defensive mode, which does not support `off`; a new
 configuration with `off` is rejected, and a namespace that stored `off` earlier
 keeps its current journal mode. Unknown modes are rejected before storing
 configuration.
+
+Every namespace connection also uses `secure_delete=ON`. This cannot be
+disabled through namespace configuration or SQL. After committing retention
+deletions, use [Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
+to finalize the deletion in FTS5 indexes and the WAL.

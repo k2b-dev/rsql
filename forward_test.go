@@ -259,12 +259,12 @@ func (w *flushWriter) Flush() {
 }
 
 func TestSQLForwardRoutes(t *testing.T) {
-	for _, route := range []string{"/query/exec", "/query/transaction"} {
+	for _, route := range []string{"/query/exec", "/query/transaction", "/purge"} {
 		if err := validateDatabaseRoute(route); err != nil {
 			t.Fatalf("%s: %v", route, err)
 		}
 	}
-	for _, route := range []string{"/query/exec/extra", "/query/transaction/../exec", "/query/other"} {
+	for _, route := range []string{"/query/exec/extra", "/query/transaction/../exec", "/query/other", "/purge/extra"} {
 		if err := validateDatabaseRoute(route); err == nil {
 			t.Fatalf("unexpected route: %s", route)
 		}

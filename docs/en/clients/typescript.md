@@ -5,7 +5,7 @@ section: Clients
 order: 70
 description: Use the stateless hierarchical TypeScript client in Bun, Node, or browsers.
 tags: [typescript, bun, browser]
-updated: 2026-07-26
+updated: 2026-12-03
 ---
 
 # TypeScript Client
@@ -49,6 +49,7 @@ client.ns(name).table(name).indexes
 client.ns(name).table(name).rows
 client.ns(name).table(name).export(...)
 client.ns(name).query
+client.ns(name).purge()
 client.ns(name).changelog
 client.ns(name).overview
 client.ns(name).events
@@ -70,6 +71,12 @@ console.log(result.data);
 ```
 
 Network and runtime failures may still reject the promise.
+
+After committing a retention deletion, call `await client.ns(name).purge()`.
+Check `result.ok` before confirming completion; retry `database_busy` or
+`sql_timeout`. See
+[Purge deleted content](/en/hosting/backups-and-scaling#purge-deleted-content)
+for the database, WAL, and backup guarantees.
 
 ## Execute SQL and atomic transactions
 

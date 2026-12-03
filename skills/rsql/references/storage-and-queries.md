@@ -95,6 +95,21 @@ WAL and SHM bytes are reported but are not included in the hard page quota.
 - CSV import maps header fields to row payloads and uses normal row insertion.
 - Table CSV export streams RFC 4180 output and shares row filters.
 
+## Deleted content
+
+Every physical namespace connection uses `secure_delete=ON` to overwrite freed
+B-tree content on DELETE and UPDATE, including setting a value to NULL. After
+committing a retention sweep, call `POST /v1/:ns/purge` (Go `db.Purge(ctx)`,
+TypeScript `client.ns(name).purge()`). Success merges obsolete FTS5 segments and
+truncates the WAL. Retry busy or timed-out purges before confirming completion;
+the deletions remain committed.
+
+A subsequent export or duplicate uses `VACUUM INTO` and contains no destroyed
+content. Earlier exports, filesystem snapshots, live application copies, and
+residual content already present in an imported database remain outside this
+guarantee. External-content FTS indexes must follow their source-table writes.
+File overwrites do not control copies maintained by the storage device.
+
 ## Bound writes and atomic transactions (1.1+)
 
 Use `/query/exec` for a single bound statement and `/query/transaction` for an
