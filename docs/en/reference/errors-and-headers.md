@@ -5,7 +5,7 @@ section: API Reference
 order: 165
 description: Handle rsql authentication, request IDs, preferences, status codes, and stable error values.
 tags: [api, errors, headers]
-updated: 2026-12-01
+updated: 2026-12-04
 ---
 
 # Errors and Headers
@@ -53,7 +53,7 @@ Stable error codes include:
 | `sql_not_read_only` | `400` | Query is outside the accepted read-only subset |
 | `sql_forbidden` | `400` | SQL operation is outside the allowed namespace subset |
 | `sql_timeout` | `408` | SQL or namespace lifecycle operation exceeded its deadline or was canceled |
-| `sql_limit_exceeded` | `413` | SQL request, parameter, result, or compilation budget exceeded |
+| `sql_limit_exceeded` | `413` | SQL request, parameter, result, or SQLite statement/compilation limit exceeded |
 | `quota_exceeded` | `507` | SQLite storage exhausted: namespace page quota or disk space |
 | `fts_purge_disabled` | `409` | Namespace contains FTS5 tables with `fts_secure_delete=false`; purge cannot confirm FTS destruction |
 | `fts_residue` | `409` | FTS protection history is uncertain after late opt-in, import with index segments, or a changed native overwrite setting; recreate affected FTS tables with `fts_secure_delete=true` before confirming purge |
@@ -62,6 +62,8 @@ Stable error codes include:
 | `internal_error` | `500` | Unexpected server failure |
 
 SQL exec/transaction errors may include a zero-based `statement_index`.
+Recognized SQLite depth, compound SELECT, column, LIKE/GLOB pattern, and parameter
+failures name the limit and its value in `message`.
 See [SQL transactions](/en/reference/sql-transactions-api).
 
 A lifecycle reservation returns `409 conflict` with the message

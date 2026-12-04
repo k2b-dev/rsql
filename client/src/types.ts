@@ -1,5 +1,6 @@
 export interface ApiErrorBody {
   statement_index?: number;
+  /** Stable server code; SQL resource limits use "sql_limit_exceeded" (HTTP 413). */
   error: string;
   message: string;
 }

@@ -72,6 +72,11 @@ console.log(result.data);
 
 Network and runtime failures may still reject the promise.
 
+SQL limits return `status: 413`, `error.error: "sql_limit_exceeded"`.
+`error.message` names recognized SQLite limits and their values;
+`error.statement_index` identifies the failing transaction entry.
+Reduce the statement before retrying.
+
 After committing a retention deletion, call `await client.ns(name).purge()`.
 Check `result.ok` before confirming completion; retry `database_busy` or
 `sql_timeout`. See

@@ -13,7 +13,8 @@ var (
 	identifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 )
 
-// APIError is a structured non-2xx rsql response.
+// APIError is a structured non-2xx rsql response. SQL resource limits use
+// Code "sql_limit_exceeded" and Status 413; Message identifies reported SQLite limits.
 type APIError struct {
 	Status         int
 	Code           string

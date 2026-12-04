@@ -2,6 +2,31 @@ import { describe, expect, test } from "bun:test";
 import { createRsqlClient } from "../src";
 
 describe("rsql HTTP transport", () => {
+  test("preserves SQLite limit diagnostics and the failing statement index", async () => {
+    const error = {
+      error: "sql_limit_exceeded",
+      message: "statement 1: SQLite limit exceeded: SQLITE_LIMIT_COLUMN (256)",
+      statement_index: 1,
+    };
+    const client = createRsqlClient({
+      url: "https://rsql.example",
+      token: "secret",
+      fetch: Object.assign(async () => Response.json(error, { status: 413 }), {
+        preconnect() {},
+      }),
+    });
+
+    const result = await client.ns("tenant").query.transaction([
+      { sql: "SELECT 1", mode: "query" },
+      { sql: `SELECT ${Array(257).fill("1").join(",")}`, mode: "query" },
+    ]);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.status).toBe(413);
+      expect(result.error).toEqual(error);
+    }
+  });
+
   test("preserves a plain-text API error", async () => {
     const client = createRsqlClient({
       url: "https://rsql.example",

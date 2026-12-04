@@ -12,6 +12,13 @@ import (
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
+const (
+	maxSQLExpressionDepth = 100
+	maxSQLColumns         = 256
+	maxSQLCompoundSelects = 100
+	maxSQLLikePattern     = 4096
+)
+
 // OpenSQLPool opens the connections that bound SQL uses for one namespace
 // file. Raw SQL never runs on a CRUD connection. A pooled SQL connection keeps
 // SQLite's parsed schema between requests; each request installs its own
@@ -82,10 +89,10 @@ func acquireSQLConnection(ctx context.Context, db *sql.DB, cfg domain.NamespaceC
 		{sqlite3.SQLITE_LIMIT_SQL_LENGTH, MaxSQLBytes},
 		{sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, MaxSQLParams},
 		{sqlite3.SQLITE_LIMIT_ATTACHED, 0},
-		{sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100},
-		{sqlite3.SQLITE_LIMIT_COLUMN, 256},
-		{sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 100},
-		{sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 4096},
+		{sqlite3.SQLITE_LIMIT_EXPR_DEPTH, maxSQLExpressionDepth},
+		{sqlite3.SQLITE_LIMIT_COLUMN, maxSQLColumns},
+		{sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, maxSQLCompoundSelects},
+		{sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, maxSQLLikePattern},
 		{sqlite3.SQLITE_LIMIT_VDBE_OP, 100000},
 	} {
 		if _, err := driver.Limit(conn, limit[0], limit[1]); err != nil {

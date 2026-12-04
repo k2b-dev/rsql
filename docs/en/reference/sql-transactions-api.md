@@ -5,7 +5,7 @@ section: API Reference
 order: 162
 description: Execute bound SQL writes and atomic transactions within one namespace.
 tags: [api, sql, transactions, limits]
-updated: 2026-12-01
+updated: 2026-12-04
 ---
 
 # SQL Writes and Transactions
@@ -200,6 +200,22 @@ occupancy. They are fixed API limits, independent of client settings.
 | LIKE/GLOB pattern / compiled VM instructions | 4,096 bytes / 100,000 |
 | Per-statement execution | namespace `query_timeout` milliseconds, default 10,000; at most 30,000 |
 | Entire SQL request, including reader/writer wait | 30 seconds |
+
+SQLite expression depth, compound SELECT terms, column counts, LIKE/GLOB
+patterns, and parameter counts return HTTP `413`, `sql_limit_exceeded` when
+they exceed SQLite's limits. The message names the reported limit and its
+value: `SQLITE_LIMIT_EXPR_DEPTH` (100),
+`SQLITE_LIMIT_COMPOUND_SELECT` (100), `SQLITE_LIMIT_COLUMN` (256),
+`SQLITE_LIMIT_LIKE_PATTERN_LENGTH` (4,096), or `SQLITE_LIMIT_VARIABLE_NUMBER`
+(1,000). The column limit also covers
+ORDER BY and GROUP BY terms. For example:
+
+```json
+{"error":"sql_limit_exceeded","message":"statement 1: SQLite limit exceeded: SQLITE_LIMIT_COLUMN (256)","statement_index":1}
+```
+
+Reduce statement complexity, select fewer columns, or shorten the pattern
+before retrying. Other malformed SQL still returns `400 invalid_request`.
 
 Result metadata is prepared before execution. The per-value limit bounds the
 combined output registers before SQLite or the driver materializes a wide row,
