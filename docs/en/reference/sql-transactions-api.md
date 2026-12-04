@@ -190,7 +190,7 @@ occupancy. They are fixed API limits, independent of client settings.
 | --- | --- |
 | Entire JSON request, including parameters and `_meta` | 1 MiB |
 | SQL text per entry | 64 KiB |
-| Parameters per entry | 1,000 |
+| Number of bound parameters per entry | 1,000 |
 | Statements per transaction | 1–100 |
 | Result rows across all query entries | 10,000 |
 | Encoded result row data across all query entries | 4 MiB |
@@ -202,8 +202,8 @@ occupancy. They are fixed API limits, independent of client settings.
 | Entire SQL request, including reader/writer wait | 30 seconds |
 
 SQLite expression depth, compound SELECT terms, column counts, LIKE/GLOB
-patterns, and parameter counts return HTTP `413`, `sql_limit_exceeded` when
-they exceed SQLite's limits. The message names the reported limit and its
+patterns, and the number of bound parameters return HTTP `413`,
+`sql_limit_exceeded` when they exceed SQLite's limits. The message names the reported limit and its
 value: `SQLITE_LIMIT_EXPR_DEPTH` (100),
 `SQLITE_LIMIT_COMPOUND_SELECT` (100), `SQLITE_LIMIT_COLUMN` (256),
 `SQLITE_LIMIT_LIKE_PATTERN_LENGTH` (4,096), or `SQLITE_LIMIT_VARIABLE_NUMBER`
@@ -216,6 +216,9 @@ ORDER BY and GROUP BY terms. For example:
 
 Reduce statement complexity, select fewer columns, or shorten the pattern
 before retrying. Other malformed SQL still returns `400 invalid_request`.
+Parameter numbers outside `?1` through `?1000`, including `?0` and `?1001`,
+are invalid requests and return `400 invalid_request`; they do not indicate
+that the number of bound parameters exceeded its limit.
 
 Result metadata is prepared before execution. The per-value limit bounds the
 combined output registers before SQLite or the driver materializes a wide row,

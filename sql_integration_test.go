@@ -27,8 +27,6 @@ func TestGoClientSQLiteLimits(t *testing.T) {
 		{"columns", "SELECT " + strings.Repeat("1,", 256) + "1", "SQLITE_LIMIT_COLUMN (256)"},
 		{"like_pattern", "SELECT 'x' LIKE '" + strings.Repeat("x", 4097) + "'", "SQLITE_LIMIT_LIKE_PATTERN_LENGTH (4096)"},
 		{"variable_count", "SELECT 1 WHERE 1 IN (" + strings.Repeat("?,", 1000) + "?)", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
-		{"variable_number", "SELECT ?1001", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
-		{"variable_zero", "SELECT ?0", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			assertLimit := func(err error, index int) {
@@ -56,12 +54,12 @@ func TestGoClientSQLiteLimits(t *testing.T) {
 			assertLimit(err, 0)
 		})
 	}
-	// Limit-like text in a caller-controlled identifier is still a syntax/name error.
-	for _, query := range []string{"SELECT FROM", `SELECT "too many columns in result set" FROM missing`, `SELECT "Expression tree is too large (maximum depth 100)"()`} {
+	// Invalid parameter numbers and limit-like identifiers remain invalid requests.
+	for _, query := range []string{"SELECT FROM", "SELECT ?0", "SELECT ?1001", `SELECT "too many columns in result set" FROM missing`, `SELECT "Expression tree is too large (maximum depth 100)"()`} {
 		_, err := db.Query.Exec(ctx, QueryStatement{SQL: query})
 		var api *APIError
 		if !errors.As(err, &api) || api.Code != "invalid_request" || api.Status != 400 || api.Message != "statement 0: invalid SQL statement or parameters" {
-			t.Fatalf("non-limit error changed: %v", err)
+			t.Fatalf("non-limit error changed for %q: %v", query, err)
 		}
 	}
 }

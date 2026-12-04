@@ -76,6 +76,8 @@ SQL limits return `status: 413`, `error.error: "sql_limit_exceeded"`.
 `error.message` names recognized SQLite limits and their values;
 `error.statement_index` identifies the failing transaction entry.
 Reduce the statement before retrying.
+The parameter limit applies to the number of bound parameters. Parameter
+numbers outside `?1` through `?1000` return `400 invalid_request`.
 
 After committing a retention deletion, call `await client.ns(name).purge()`.
 Check `result.ok` before confirming completion; retry `database_busy` or
