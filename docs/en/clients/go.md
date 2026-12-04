@@ -130,6 +130,12 @@ Go 1.26 or newer is required.
 Non-2xx responses return `*rsql.APIError` with `Status`, `Code`, `Message`, and
 response headers.
 
+SQL limits return `Status: 413`, `Code: "sql_limit_exceeded"`. `Message` names
+recognized SQLite limits and their values; `StatementIndex` identifies the
+failing transaction entry. Reduce the statement before retrying.
+The parameter limit applies to the number of bound parameters. Parameter
+numbers outside `?1` through `?1000` return `400 invalid_request`.
+
 ```go
 var apiErr *rsql.APIError
 if errors.As(err, &apiErr) && apiErr.Status == http.StatusInsufficientStorage {

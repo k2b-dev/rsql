@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -258,7 +259,29 @@ func (p *sqlPolicy) sqlError(err error) error {
 		switch e.Code() & 0xff {
 		case sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_NOMEM:
 			return domain.NewError(domain.ErrSQLLimitExceeded, 413, "SQLite resource limit exceeded")
-		case sqlite3.SQLITE_ERROR, sqlite3.SQLITE_RANGE, sqlite3.SQLITE_MISMATCH:
+		case sqlite3.SQLITE_ERROR:
+			// These limits share SQLITE_ERROR with syntax errors. Match SQLite's
+			// diagnostic, never arbitrary substrings in SQL identifiers or values.
+			message := strings.TrimSuffix(strings.TrimPrefix(e.Error(), "SQL logic error: "), " (1)")
+			var limit string
+			switch {
+			case strings.HasPrefix(message, "Expression tree is too large (maximum depth "), message == "VIEWs and/or subqueries nested too deep":
+				limit = fmt.Sprintf("SQLITE_LIMIT_EXPR_DEPTH (%d)", maxSQLExpressionDepth)
+			case message == "too many terms in compound SELECT":
+				limit = fmt.Sprintf("SQLITE_LIMIT_COMPOUND_SELECT (%d)", maxSQLCompoundSelects)
+			case strings.HasPrefix(message, "too many columns in "), strings.HasPrefix(message, "too many columns on "),
+				message == "too many terms in ORDER BY clause", message == "too many terms in GROUP BY clause":
+				limit = fmt.Sprintf("SQLITE_LIMIT_COLUMN (%d)", maxSQLColumns)
+			case message == "LIKE or GLOB pattern too complex":
+				limit = fmt.Sprintf("SQLITE_LIMIT_LIKE_PATTERN_LENGTH (%d)", maxSQLLikePattern)
+			case message == "too many SQL variables":
+				limit = fmt.Sprintf("SQLITE_LIMIT_VARIABLE_NUMBER (%d)", MaxSQLParams)
+			}
+			if limit != "" {
+				return domain.NewError(domain.ErrSQLLimitExceeded, 413, "SQLite limit exceeded: "+limit)
+			}
+			return domain.NewError(domain.ErrInvalidRequest, 400, "invalid SQL statement or parameters")
+		case sqlite3.SQLITE_RANGE, sqlite3.SQLITE_MISMATCH:
 			return domain.NewError(domain.ErrInvalidRequest, 400, "invalid SQL statement or parameters")
 		}
 	}
