@@ -274,7 +274,7 @@ func (p *sqlPolicy) sqlError(err error) error {
 				limit = fmt.Sprintf("SQLITE_LIMIT_COLUMN (%d)", maxSQLColumns)
 			case message == "LIKE or GLOB pattern too complex":
 				limit = fmt.Sprintf("SQLITE_LIMIT_LIKE_PATTERN_LENGTH (%d)", maxSQLLikePattern)
-			case message == "too many SQL variables":
+			case message == "too many SQL variables", strings.HasPrefix(message, "variable number must be between ?1 and ?"):
 				limit = fmt.Sprintf("SQLITE_LIMIT_VARIABLE_NUMBER (%d)", MaxSQLParams)
 			}
 			if limit != "" {

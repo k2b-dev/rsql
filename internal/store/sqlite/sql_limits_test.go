@@ -37,6 +37,8 @@ func TestSQLiteLimitErrors(t *testing.T) {
 		{"group_by", "SELECT 1 GROUP BY " + strings.Repeat("1,", 256) + "1", "SQLITE_LIMIT_COLUMN (256)"},
 		{"like_pattern", "SELECT 'x' LIKE '" + strings.Repeat("x", 4097) + "'", "SQLITE_LIMIT_LIKE_PATTERN_LENGTH (4096)"},
 		{"variable_count", "SELECT 1 WHERE 1 IN (" + strings.Repeat("?,", 1000) + "?)", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
+		{"variable_number", "SELECT ?1001", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
+		{"variable_zero", "SELECT ?0", "SQLITE_LIMIT_VARIABLE_NUMBER (1000)"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// Confirm the actual driver diagnostic, rather than fabricating errors.
