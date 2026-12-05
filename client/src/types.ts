@@ -110,7 +110,11 @@ export interface ExecResult {
 
 export type StatementResult<Row extends Record<string, unknown> = Record<string, unknown>> =
   | ExecResult
-  | { data: Row[]; /** The result's column names in statement order, also when no row matches. */ columns: string[] };
+  | {
+      data: Row[];
+      /** The result's column names in statement order, also when no row matches. Always set by servers from 1.4.0 on. */
+      columns?: string[];
+    };
 
 export interface TransactionResult<Row extends Record<string, unknown> = Record<string, unknown>> {
   results: StatementResult<Row>[];
@@ -347,7 +351,7 @@ export interface NamespaceModule {
   tables: TablesModule;
   table<Row extends Record<string, unknown> = Record<string, unknown>>(name: string): TableModule<Row>;
   query: {
-    /** One statement answers `{ data, columns }`, a batch `{ results: [{ data, columns }] }`; `columns` keeps statement order. */
+    /** One statement answers `{ data, columns }`, a batch `{ results: [{ data, columns }] }`; `columns` keeps statement order (servers from 1.4.0 on). */
     run(request: QueryRequest): Promise<RsqlResult<Record<string, unknown>>>;
     batch(statements: QueryStatement[]): Promise<RsqlResult<Record<string, unknown>>>;
     exec(statement: QueryStatement): Promise<RsqlResult<ExecResult>>;
