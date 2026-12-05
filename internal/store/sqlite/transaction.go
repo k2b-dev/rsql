@@ -51,6 +51,9 @@ type ExecResult struct {
 // StatementResult contains either rows or an execution result, according to mode.
 type StatementResult struct {
 	Data *[]map[string]any `json:"data,omitempty"`
+	// Columns names the result columns in statement order, also for an empty
+	// result; rows are objects, so they cannot carry that order themselves.
+	Columns *[]string `json:"columns,omitempty"`
 	*ExecResult
 }
 
@@ -250,8 +253,12 @@ func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy,
 			return StatementResult{}, policy.sqlError(err)
 		}
 		defer rows.Close()
+		columns, err := rows.Columns()
+		if err != nil {
+			return StatementResult{}, policy.sqlError(err)
+		}
 		data, err := budget.scan(rows)
-		return StatementResult{Data: &data}, policy.sqlError(err)
+		return StatementResult{Data: &data, Columns: &columns}, policy.sqlError(err)
 	}
 	r, err := conn.ExecContext(ctx, st.SQL, params...)
 	if err != nil {

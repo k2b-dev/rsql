@@ -54,11 +54,12 @@ Content-Type: application/json
 ```
 
 ```json
-{"results":[{"changes":1,"lastInsertRowid":12},{"data":[{"id":12,"body":"first"}]}]}
+{"results":[{"changes":1,"lastInsertRowid":12},{"data":[{"id":12,"body":"first"}],"columns":["id","body"]}]}
 ```
 
 Each entry defaults to `mode: "exec"`. `mode: "query"` returns `data`, including
-an empty array for no rows. Query mode also supports DML with `RETURNING`.
+an empty array for no rows, and `columns` with the result's column names in
+statement order. Query mode also supports DML with `RETURNING`.
 Results appear in input order and are sent only after commit. All statements
 run on one connection under the namespace writer lock. Reads inside the
 transaction see earlier writes. Existing readers retain SQLite's isolation

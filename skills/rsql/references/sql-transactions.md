@@ -44,7 +44,7 @@ Content-Type: application/json
 ```
 
 ```json
-{"results":[{"changes":1,"lastInsertRowid":12},{"data":[{"id":12,"body":"first"}]}]}
+{"results":[{"changes":1,"lastInsertRowid":12},{"data":[{"id":12,"body":"first"}],"columns":["id","body"]}]}
 ```
 
 Each entry defaults to `mode: "exec"`. `mode: "query"` returns `data`, including
