@@ -625,6 +625,6 @@ test("bound SQL exec, mixed atomic transaction, and indexed rollback", async () 
     const other = await client.ns("sql_two").query.transaction([{ sql: "SELECT * FROM records", mode: "query" }]);
     expect(other.ok).toBe(false);
     // Existing query.batch remains the read-only convenience API.
-    expect((await expectOk(db.query.batch([{ sql: "SELECT COUNT(*) AS count FROM records" }]))).results).toEqual([{ data: [{ count: 1 }] }]);
+    expect((await expectOk(db.query.batch([{ sql: "SELECT COUNT(*) AS count FROM records" }]))).results).toEqual([{ data: [{ count: 1 }], columns: ["count"] }]);
   });
 });

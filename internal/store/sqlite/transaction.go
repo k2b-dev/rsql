@@ -257,6 +257,9 @@ func executeSQLStatement(ctx context.Context, conn *sql.Conn, policy *sqlPolicy,
 		if err != nil {
 			return StatementResult{}, policy.sqlError(err)
 		}
+		if err := budget.charge(columns); err != nil {
+			return StatementResult{}, err
+		}
 		data, err := budget.scan(rows)
 		return StatementResult{Data: &data, Columns: &columns}, policy.sqlError(err)
 	}
@@ -382,6 +385,20 @@ func wordStart(c byte) bool { return c == '_' || c|0x20 >= 'a' && c|0x20 <= 'z' 
 func wordByte(c byte) bool  { return wordStart(c) || c >= '0' && c <= '9' }
 
 type resultBudget struct{ bytes, rows int }
+
+// charge counts a result's encoded column names, `"columns":[...]`, before any
+// row: names are part of the response even when no row matches.
+func (b *resultBudget) charge(columns []string) error {
+	size := len(`,"columns":[]`)
+	for _, col := range columns {
+		size += sqlJSONStringSize(col) + 1
+	}
+	b.bytes -= size
+	if b.bytes < 0 {
+		return domain.NewError(domain.ErrSQLLimitExceeded, 413, "SQL results exceed 4 MiB")
+	}
+	return nil
+}
 
 func (b *resultBudget) scan(rows *sql.Rows) ([]map[string]any, error) {
 	cols, err := rows.Columns()

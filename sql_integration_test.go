@@ -92,6 +92,14 @@ func TestGoClientSQLTransaction(t *testing.T) {
 	if len(out.Results) != 2 || out.Results[0].ExecResult == nil || out.Results[0].Changes != 1 || out.Results[1].Data == nil || (*out.Results[1].Data)[0]["value"] != "updated" {
 		t.Fatalf("results: %+v", out.Results)
 	}
+	// The public result keeps the column order of query mode, also for an empty result.
+	if out.Results[1].Columns == nil || strings.Join(*out.Results[1].Columns, ",") != "value" || out.Results[0].Columns != nil {
+		t.Fatalf("columns: %+v", out.Results)
+	}
+	empty, err := db.Query.Transaction(ctx, []TransactionStatement{{SQL: `SELECT value, id FROM records WHERE id < 0`, Mode: "query"}})
+	if err != nil || empty.Results[0].Columns == nil || strings.Join(*empty.Results[0].Columns, ",") != "value,id" {
+		t.Fatalf("empty columns: %+v %v", empty, err)
+	}
 	_, err = db.Query.Transaction(ctx, []TransactionStatement{
 		{SQL: `INSERT INTO records(value) VALUES(?)`, Params: []any{"rollback"}},
 		{SQL: `INSERT INTO records(value) VALUES(?)`, Params: []any{"updated"}},

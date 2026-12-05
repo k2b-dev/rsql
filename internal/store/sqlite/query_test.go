@@ -1,8 +1,10 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -84,6 +86,39 @@ func TestQueryColumnsKeepStatementOrder(t *testing.T) {
 	// Equal names stay two columns here, although a row object keeps one key.
 	if got := results[1]["columns"].([]string); !slices.Equal(got, []string{"first", "first"}) {
 		t.Fatalf("repeated name columns = %v", got)
+	}
+}
+
+// TestQueryColumnsCountTowardsResultBudget: column names are part of the
+// response, so long names over empty results cannot outgrow the 4 MiB budget,
+// neither in a read batch nor in a transaction, which then rolls back.
+func TestQueryColumnsCountTowardsResultBudget(t *testing.T) {
+	db, path := openTestDB(t)
+	long := strings.Repeat("n", 60000)
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW v AS SELECT id AS "` + long + `" FROM t`); err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	statements := make([]QueryStatement, 100)
+	for i := range statements {
+		statements[i] = QueryStatement{SQL: "SELECT * FROM v"}
+	}
+	var e *domain.Error
+	if _, err := ExecuteReadOnly(db, QueryRequest{Statements: statements}); !errors.As(err, &e) || e.Code != domain.ErrSQLLimitExceeded {
+		t.Fatalf("read batch: %v", err)
+	}
+	tx := []TransactionStatement{{SQL: `INSERT INTO t(v) VALUES ('rolled back')`}}
+	for range 99 {
+		tx = append(tx, TransactionStatement{SQL: "SELECT * FROM v WHERE 0", Mode: "query"})
+	}
+	if _, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), TransactionRequest{Statements: tx}); !errors.As(err, &e) || e.Code != domain.ErrSQLLimitExceeded {
+		t.Fatalf("transaction: %v", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("rollback: %d %v", count, err)
 	}
 }
 

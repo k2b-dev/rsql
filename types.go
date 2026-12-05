@@ -166,6 +166,9 @@ type ExecResult struct {
 // StatementResult contains Data for query mode or ExecResult for exec mode.
 type StatementResult struct {
 	Data *[]map[string]any `json:"data,omitempty"`
+	// Columns names the result columns of query mode in statement order, also
+	// for an empty result.
+	Columns *[]string `json:"columns,omitempty"`
 	*ExecResult
 }
 
