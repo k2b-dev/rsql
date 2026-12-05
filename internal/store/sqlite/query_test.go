@@ -1,7 +1,10 @@
 package sqlite
 
 import (
+	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/k2b-dev/rsql/internal/domain"
@@ -47,6 +50,75 @@ func TestQueryReadOnlyExecution(t *testing.T) {
 	}
 	if _, err := ExecuteReadOnly(db, QueryRequest{SQL: "SELECT 1 -- comment"}); err == nil {
 		t.Fatal("expected comment-based query rejection")
+	}
+}
+
+// TestQueryColumnsKeepStatementOrder: rows are JSON objects, whose keys carry no
+// order, so each result names its columns as the statement returns them, also
+// when no row matches.
+func TestQueryColumnsKeepStatementOrder(t *testing.T) {
+	db, _ := openTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, z TEXT, a TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO t(z, a) VALUES ('z1', 'a1')`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+	want := []string{"z", "id", "a", "count(*)"}
+	res, err := ExecuteReadOnly(db, QueryRequest{SQL: "SELECT z, id, a, count(*) FROM t GROUP BY id"})
+	if err != nil {
+		t.Fatalf("execute read-only query: %v", err)
+	}
+	if got := res.(map[string]any)["columns"].([]string); !slices.Equal(got, want) {
+		t.Fatalf("columns = %v, want %v", got, want)
+	}
+	empty, err := ExecuteReadOnly(db, QueryRequest{Statements: []QueryStatement{
+		{SQL: "SELECT z, id FROM t WHERE id < 0"},
+		{SQL: "SELECT a AS first, a AS first FROM t"},
+	}})
+	if err != nil {
+		t.Fatalf("execute batch query: %v", err)
+	}
+	results := empty.(map[string]any)["results"].([]map[string]any)
+	if got := results[0]["columns"].([]string); !slices.Equal(got, []string{"z", "id"}) {
+		t.Fatalf("empty result columns = %v", got)
+	}
+	// Equal names stay two columns here, although a row object keeps one key.
+	if got := results[1]["columns"].([]string); !slices.Equal(got, []string{"first", "first"}) {
+		t.Fatalf("repeated name columns = %v", got)
+	}
+}
+
+// TestQueryColumnsCountTowardsResultBudget: column names are part of the
+// response, so long names over empty results cannot outgrow the 4 MiB budget,
+// neither in a read batch nor in a transaction, which then rolls back.
+func TestQueryColumnsCountTowardsResultBudget(t *testing.T) {
+	db, path := openTestDB(t)
+	long := strings.Repeat("n", 60000)
+	if _, err := db.Exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VIEW v AS SELECT id AS "` + long + `" FROM t`); err != nil {
+		t.Fatalf("create view: %v", err)
+	}
+	statements := make([]QueryStatement, 100)
+	for i := range statements {
+		statements[i] = QueryStatement{SQL: "SELECT * FROM v"}
+	}
+	var e *domain.Error
+	if _, err := ExecuteReadOnly(db, QueryRequest{Statements: statements}); !errors.As(err, &e) || e.Code != domain.ErrSQLLimitExceeded {
+		t.Fatalf("read batch: %v", err)
+	}
+	tx := []TransactionStatement{{SQL: `INSERT INTO t(v) VALUES ('rolled back')`}}
+	for range 99 {
+		tx = append(tx, TransactionStatement{SQL: "SELECT * FROM v WHERE 0", Mode: "query"})
+	}
+	if _, _, err := ExecuteTransaction(context.Background(), path, sqlTestConfig(), TransactionRequest{Statements: tx}); !errors.As(err, &e) || e.Code != domain.ErrSQLLimitExceeded {
+		t.Fatalf("transaction: %v", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("rollback: %d %v", count, err)
 	}
 }
 

@@ -103,7 +103,7 @@ func ExecuteReadOnlyOn(ctx context.Context, db *sql.DB, cfg domain.NamespaceConf
 			}
 			return nil, err
 		}
-		out = append(out, map[string]any{"data": *result.Data})
+		out = append(out, map[string]any{"data": *result.Data, "columns": *result.Columns})
 	}
 	if batch {
 		return map[string]any{"results": out}, nil

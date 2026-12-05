@@ -607,7 +607,7 @@ test("bound SQL exec, mixed atomic transaction, and indexed rollback", async () 
       { sql: "UPDATE records SET value=? WHERE id=?", params: ["updated", 1] },
       { sql: "SELECT value FROM records WHERE id=?", params: [1], mode: "query" },
     ]));
-    expect(out.results).toEqual([{ changes: 1 }, { data: [{ value: "updated" }] }]);
+    expect(out.results).toEqual([{ changes: 1 }, { data: [{ value: "updated" }], columns: ["value"] }]);
     const failed = await db.query.transaction([
       { sql: "INSERT INTO records(value) VALUES(?)", params: ["rollback"] },
       { sql: "INSERT INTO records(value) VALUES(?)", params: ["updated"] },
@@ -618,13 +618,13 @@ test("bound SQL exec, mixed atomic transaction, and indexed rollback", async () 
       expect(failed.error.statement_index).toBe(1);
     }
     const check = await expectOk(db.query.transaction([{ sql: "SELECT COUNT(*) AS count FROM records", mode: "query" }]));
-    expect(check.results).toEqual([{ data: [{ count: 1 }] }]);
+    expect(check.results).toEqual([{ data: [{ count: 1 }], columns: ["count"] }]);
     const forbidden = await db.query.exec({ sql: "ATTACH DATABASE ? AS attached", params: [":memory:"] });
     expect(forbidden.ok).toBe(false);
     if (!forbidden.ok) expect(forbidden.error.error).toBe("sql_forbidden");
     const other = await client.ns("sql_two").query.transaction([{ sql: "SELECT * FROM records", mode: "query" }]);
     expect(other.ok).toBe(false);
     // Existing query.batch remains the read-only convenience API.
-    expect((await expectOk(db.query.batch([{ sql: "SELECT COUNT(*) AS count FROM records" }]))).results).toEqual([{ data: [{ count: 1 }] }]);
+    expect((await expectOk(db.query.batch([{ sql: "SELECT COUNT(*) AS count FROM records" }]))).results).toEqual([{ data: [{ count: 1 }], columns: ["count"] }]);
   });
 });

@@ -29,8 +29,13 @@ Single query:
 Response:
 
 ```json
-{"data":[{"id":1,"name":"Ada","status":"active"}]}
+{"data":[{"id":1,"name":"Ada","status":"active"}],"columns":["id","name","status"]}
 ```
+
+`columns` names the result columns in the order the statement returns them,
+also when no row matches. Each row is an object, so its keys carry no order;
+two result columns with the same name appear twice in `columns` but once in a
+row. Give them distinct names with `AS` when both values matter.
 
 Batch:
 
@@ -43,7 +48,7 @@ Batch:
 }
 ```
 
-Batch responses use `{"results":[{"data":[...]},{"data":[...]}]}`. Statements
+Batch responses use `{"results":[{"data":[...],"columns":[...]},{"data":[...],"columns":[...]}]}`. Statements
 execute sequentially and remain non-atomic. Queries accept bound positional
 parameters and run under the namespace SQL authorizer, execution deadlines,
 and input/result budgets described in
